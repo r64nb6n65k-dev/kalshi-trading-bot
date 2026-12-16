@@ -1,0 +1,210 @@
+"""The 15-minute plan: 25c dip method and 95c finish method."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from kalshi_bot.exchange.models import Market, Side
+from kalshi_bot.strategies.base import UnderlyingTick
+from kalshi_bot.weather.fifteen import Plan, classify_trend, decide, is_fifteen
+from kalshi_bot.weather.settings import WeatherSettings
+from tests.unit.test_weather_engine import _engine
+
+OPEN = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)  # 10:00 AM Eastern
+CLOSE = OPEN + timedelta(minutes=15)
+TICKER = "KXBTC15M-26DEC161015-15"
+WS = WeatherSettings()
+
+
+def mkt(yes_bid: int, yes_ask: int, size: int = 10_000) -> Market:
+    return Market.model_validate({
+        "ticker": TICKER, "event_ticker": TICKER.rsplit("-", 1)[0], "status": "active",
+        "yes_bid": yes_bid, "yes_ask": yes_ask, "no_bid": 100 - yes_ask, "no_ask": 100 - yes_bid,
+        "yes_bid_size": size, "yes_ask_size": size,
+        "open_time": OPEN.isoformat(), "close_time": CLOSE.isoformat(),
+    })  # fmt: skip
+
+
+def plan(trend: str = "choppy") -> Plan:
+    return Plan(TICKER, OPEN, CLOSE, "BTC", trend=trend)
+
+
+def at(minutes: float) -> datetime:
+    return OPEN + timedelta(minutes=minutes)
+
+
+def test_is_fifteen() -> None:
+    assert is_fifteen("KXBTC15M-26DEC161015-15") and is_fifteen("KXWTI15M-26DEC161015-15")
+    assert not is_fifteen("KXBTCD-26DEC1610-T100000") and not is_fifteen("KXHIGHNY-26DEC16-B50.5")
+
+
+def test_trend() -> None:
+    assert classify_trend([100 + i for i in range(20)]) == "up"
+    assert classify_trend([100 - i for i in range(20)]) == "down"
+    assert classify_trend([100, 105, 99, 104, 100, 106, 98, 103, 101, 100, 102]) == "choppy"
+    assert classify_trend([100.0] * 3) == "unknown"  # not enough data
+
+
+def test_dip_follows_the_trend() -> None:
+    # YES (up side) offered at 25c in the first 2 minutes.
+    m = mkt(23, 25)
+    up = decide(plan("up"), m, at(1), WS)
+    assert up is not None and up.buy and up.side is Side.YES and up.price == 25
+    assert up.count == 400  # $100 / 25c
+    assert decide(plan("down"), m, at(1), WS) is None  # wrong side for a down trend
+    assert decide(plan("choppy"), m, at(1), WS) is not None
+    # NO (down side) offered at 25c: only down or choppy buy it.
+    m2 = mkt(75, 77)  # NO ask = 25
+    down = decide(plan("down"), m2, at(1), WS)
+    assert down is not None and down.side is Side.NO and down.price == 25
+    assert decide(plan("up"), m2, at(1), WS) is None
+
+
+def test_dip_only_in_first_two_minutes() -> None:
+    assert decide(plan(), mkt(23, 25), at(2.5), WS) is None
+
+
+def test_dip_take_profit_and_late_profitable_exit() -> None:
+    p = plan()
+    p.leg, p.side, p.entry, p.bought, p.count = "dip", Side.YES, 25, 400, 400
+    assert decide(p, mkt(40, 42), at(3), WS) is None  # 40c, 12 min left: keep waiting
+    tp = decide(p, mkt(45, 47), at(3), WS)
+    assert tp is not None and not tp.buy and tp.price == 45 and tp.count == 400
+    # Under 10 minutes left: any profit after fees.
+    early = decide(p, mkt(27, 29), at(4), WS)  # 11 min left
+    assert early is None
+    late = decide(p, mkt(27, 29), at(6), WS)  # 9 min left
+    assert late is not None and not late.buy and late.price == 27
+    assert decide(p, mkt(25, 27), at(6), WS) is None  # break-even loses the fees
+
+
+def test_late_method_only_if_25c_never_touched() -> None:
+    p = plan()
+    assert decide(p, mkt(48, 52), at(1), WS) is None  # first 2 min, nothing at 25
+    buy = decide(p, mkt(94, 95), at(11), WS)  # 4 min left, YES at 95
+    assert buy is not None and buy.buy and buy.side is Side.YES and buy.price == 95
+    assert buy.count == 1052  # $1,000 / 95c
+    no_buy = decide(plan(), mkt(5, 6), at(11), WS)  # NO ask = 95
+    assert no_buy is not None and no_buy.side is Side.NO
+    assert decide(plan(), mkt(94, 95), at(9), WS) is None  # 6 min left: too early
+    assert decide(plan(), mkt(96, 97), at(11), WS) is None  # 97c is not 95c
+    touched = plan("down")
+    assert decide(touched, mkt(23, 25), at(1), WS) is None  # touched 25, wrong trend
+    assert touched.touched_25
+    assert decide(touched, mkt(94, 95), at(11), WS) is None
+
+
+def test_late_stop_loss() -> None:
+    p = plan()
+    p.leg, p.side, p.entry, p.bought, p.count = "late", Side.YES, 95, 1052, 1052
+    assert decide(p, mkt(90, 92), at(12), WS) is None  # ride
+    stop = decide(p, mkt(85, 88), at(12), WS)
+    assert stop is not None and not stop.buy and stop.price == 85
+
+
+def test_sell_size_limited_by_buyers() -> None:
+    p = plan()
+    p.leg, p.side, p.entry, p.bought, p.count = "late", Side.YES, 95, 1052, 1052
+    stop = decide(p, mkt(80, 88, size=300), at(12), WS)
+    assert stop is not None and stop.count == 300
+
+
+# --- engine: a whole market's life in paper mode ------------------------------
+
+
+class FakeKalshi15:
+    authenticated = False
+
+    def __init__(self) -> None:
+        self.m = mkt(48, 52)
+
+    async def get_all_markets(self, **params: Any) -> list[Market]:
+        return [self.m]
+
+
+class FakeFeed:
+    def __init__(self, rising: bool) -> None:
+        self.rising = rising
+        self.now = OPEN
+
+    def snapshot(self, product: str) -> tuple[UnderlyingTick, ...]:
+        step = 1.0 if self.rising else -1.0
+        start = self.now - timedelta(seconds=600)
+        return tuple(
+            UnderlyingTick(100_000 + step * i, 1.0, start + timedelta(seconds=20 * i), "cb")
+            for i in range(30)
+        )
+
+    async def start(self) -> None:
+        return None
+
+
+def _eng15(tmp_path: Path, rising: bool = True):  # type: ignore[no-untyped-def]
+    eng = _engine(tmp_path, "paper", [], strategy="live")
+    eng.client = FakeKalshi15()  # type: ignore[assignment]
+    eng.price_feed = FakeFeed(rising)
+    return eng
+
+
+def _run(eng: Any, when: datetime, yes_bid: int, yes_ask: int) -> None:
+    eng.client.m = mkt(yes_bid, yes_ask)
+    eng.price_feed.now = when
+    eng.now_fn = lambda: when
+    asyncio.run(eng.fifteen_cycle())
+
+
+def test_engine_dip_buy_then_take_profit(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path, rising=True)
+    _run(eng, at(0.5), 48, 52)
+    assert not eng.ledger.positions
+    assert eng.fifteen_plans[TICKER].trend == "up"
+    _run(eng, at(1.0), 23, 25)  # dip: buy 400 YES at 25c
+    assert eng.ledger.positions[TICKER].count == 400
+    _run(eng, at(1.5), 23, 25)  # no second buy
+    assert eng.ledger.positions[TICKER].count == 400
+    _run(eng, at(4.0), 45, 47)  # take profit
+    assert TICKER not in eng.ledger.positions
+    assert eng.ledger.realized_cents > 0  # (45-25) x 400 minus fees
+    _run(eng, at(12.0), 94, 95)  # already traded this market: no 95c buy
+    assert TICKER not in eng.ledger.positions
+    from kalshi_bot.weather.dashboard import recent_rows
+
+    settles = recent_rows(eng.datalog.dir, {"settle"})
+    assert settles and settles[-1]["result"] == "sold" and settles[-1]["pnl"] == 20 * 400
+    assert eng.fifteen_status["markets"] == 1
+
+
+def test_engine_late_buy_then_stop(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path)
+    _run(eng, at(1.0), 48, 52)
+    _run(eng, at(11.0), 94, 95)  # buy 1052 YES at 95c
+    assert eng.ledger.positions[TICKER].count == 1052
+    _run(eng, at(12.0), 85, 88)  # stop loss
+    assert TICKER not in eng.ledger.positions
+    assert eng.ledger.realized_cents < 0
+
+
+def test_engine_off_switch(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"fifteen": False})
+    assert eng.ws.fifteen is False
+
+
+def test_defaults_run_only_the_fifteen_minute_plan() -> None:
+    ws = WeatherSettings()
+    assert ws.fifteen and ws.strategy == "live"
+    assert not ws.weather and not ws.sports and not ws.prices
+
+
+def test_weather_off_cycle_touches_no_weather_markets(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False, "sports": False, "prices": False})
+
+    async def boom(**params: Any) -> list[Market]:
+        raise AssertionError("weather cycle should not search markets")
+
+    eng.client.get_all_markets = boom  # type: ignore[method-assign]
+    assert asyncio.run(eng.cycle()) == []

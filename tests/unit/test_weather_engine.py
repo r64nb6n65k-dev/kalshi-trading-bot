@@ -65,6 +65,9 @@ def _engine(  # type: ignore[no-untyped-def]
 ):
     ws = WeatherSettings(
         strategy=strategy,
+        weather=True,
+        sports=True,
+        prices=True,
         stations="NYC",
         kinds="high",
         data_dir=str(tmp_path),

@@ -21,13 +21,21 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from kalshi_bot.exchange.client import KalshiClient
-from kalshi_bot.exchange.models import Action, Market, Side
+from kalshi_bot.exchange.models import (
+    Action,
+    Market,
+    OrderRequest,
+    OrderType,
+    Side,
+    TimeInForce,
+)
 from kalshi_bot.risk.manager import RiskManager
 from kalshi_bot.telemetry.logging import get_logger
 from kalshi_bot.weather.brackets import WeatherEvent, group_events, parse_event_date
 from kalshi_bot.weather.calibration import CalibrationStore
 from kalshi_bot.weather.datalog import DataLog
 from kalshi_bot.weather.fees import fee_cents, fee_per_contract
+from kalshi_bot.weather.fifteen import Move, Plan, decide, is_fifteen, trend_from_ticks
 from kalshi_bot.weather.forecasts import ForecastBundle, OpenMeteoClient
 from kalshi_bot.weather.ledger import PaperLedger, budget_from_live, day_of
 from kalshi_bot.weather.live import (
@@ -42,6 +50,7 @@ from kalshi_bot.weather.markets import (
     HOURLY_INDEX_IDS,
     HOURLY_STATIONS,
     RAIN_SERIES,
+    RAIN_STATIONS,
     Candidate,
     candidate_rows,
     decide_binary,
@@ -60,6 +69,7 @@ from kalshi_bot.weather.prices import (
     PRODUCTS,
     asset_for,
     contract_kind,
+    in_futures_break,
     price_verdict,
     vol_per_sqrt_second,
 )
@@ -186,6 +196,8 @@ class WeatherEngine:
         self._sports_series: tuple[float, list[str]] = (float("-inf"), [])
         self._series_markets: dict[str, tuple[float, list[Market]]] = {}
         self.price_status: dict[str, Any] = {}
+        self.fifteen_plans: dict[str, Plan] = {}
+        self.fifteen_status: dict[str, Any] = {}
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -820,7 +832,7 @@ class WeatherEngine:
                     rows.append((m, city, None))  # not today yet
                     continue
                 try:
-                    icao = await self.nws.nearest_station(place)
+                    icao = RAIN_STATIONS.get(city) or await self.nws.nearest_station(place)
                 except Exception as exc:
                     logger.warning("%s: nearest station lookup failed: %s", city, exc)
                     rows.append((m, city, None))
@@ -849,7 +861,9 @@ class WeatherEngine:
 
     async def cycle(self) -> list[EventSnapshot]:
         now = self.now_fn()
-        if self.ws.strategy == "live":
+        if self.ws.strategy == "live" and not self.ws.weather:
+            snapshots, self._extra = [], []  # weather switched off: settle bets only
+        elif self.ws.strategy == "live":
             snapshots = await self._cycle_live(now)
         elif self.ws.strategy == "simple":
             snapshots = await self._cycle_simple(now)
@@ -948,13 +962,21 @@ class WeatherEngine:
             ],
         )
 
-    async def _execute(self, d: Decision, positions: dict[str, int], event_ticker: str) -> None:
+    async def _execute(
+        self,
+        d: Decision,
+        positions: dict[str, int],
+        event_ticker: str,
+        check_risk: bool = True,
+    ) -> tuple[int, int]:
+        """Place (or paper-fill) the order. Returns (contracts filled, price)."""
         o = d.order
         cur = positions.get(o.ticker, 0)
-        verdict = self.risk.check(o, cur)
-        if not verdict.approved:
-            logger.warning("Risk veto %s: %s", o.ticker, verdict.reason)
-            return
+        if check_risk:
+            verdict = self.risk.check(o, cur)
+            if not verdict.approved:
+                logger.warning("Risk veto %s: %s", o.ticker, verdict.reason)
+                return 0, d.price
         signed = o.count * (1 if o.side is Side.YES else -1) * (1 if o.action is Action.BUY else -1)
         if self.mode == "paper":
             fee = fee_cents(d.price, o.count, self.ws.fee_rate)
@@ -967,7 +989,7 @@ class WeatherEngine:
             except Exception:
                 logger.exception("Live order failed: %s", o)
                 self.datalog.write("order_error", ticker=o.ticker, reason=d.reason)
-                return
+                return 0, d.price
             filled = resp.fill_count
             price = resp.outcome_fill_price or d.price
             if filled:
@@ -1000,6 +1022,7 @@ class WeatherEngine:
             edge=d.edge,
             reason=d.reason,
         )
+        return filled, price
 
     async def _settle_paper(self) -> None:
         if time.monotonic() - self._last_settle < self.ws.settle_check_interval:
@@ -1203,8 +1226,13 @@ class WeatherEngine:
             close = _parse_ts(m.close_time)
             if asset is None or close is None:
                 continue
+            if self.ws.fifteen and is_fifteen(m.ticker):
+                continue  # handled by the 15-minute plan
             status["price_markets"] += 1
             current = m.ticker
+            if asset not in CRYPTO and in_futures_break(close):
+                skip("futures daily break (5-6pm ET)")
+                continue
             if (m.status or "active") not in ("active", "open", "initialized"):
                 skip(f"market {m.status}")
                 continue
@@ -1268,6 +1296,122 @@ class WeatherEngine:
         self._fast_snaps = fast
         self.last_snapshots = self._slow_snaps + fast
 
+    async def fifteen_cycle(self) -> None:
+        """One pass of the 15-minute plan over every open 15M market."""
+        now = self.now_fn()
+        status: dict[str, Any] = {
+            "checked_at": now.isoformat(timespec="seconds"), "markets": 0, "error": None,
+        }  # fmt: skip
+        self.fifteen_status = status
+        try:
+            markets = await self.client.get_all_markets(
+                min_close_ts=int(now.timestamp()),
+                max_close_ts=int(now.timestamp() + 16 * 60),
+                mve_filter="exclude",
+            )
+        except Exception as exc:
+            logger.warning("15-min market fetch failed: %s", exc)
+            status["error"] = f"Kalshi search failed: {exc}"[:200]
+            return
+        positions, _, _ = await self._account()
+        for m in markets:
+            if not is_fifteen(m.ticker):
+                continue
+            close = _parse_ts(m.close_time)
+            if close is None or (m.status or "active") not in ("active", "open", "initialized"):
+                continue
+            asset = asset_for(m.ticker.split("-")[0])
+            plan = self.fifteen_plans.get(m.ticker)
+            if plan is None:
+                plan = Plan(m.ticker, _parse_ts(m.open_time) or close - timedelta(minutes=15),
+                            close, asset)  # fmt: skip
+                held = positions.get(m.ticker, 0)
+                if held:  # restarted mid-market: pick the position back up
+                    pos = self.ledger.positions.get(m.ticker)
+                    plan.side = Side.YES if held > 0 else Side.NO
+                    plan.count = plan.bought = abs(held)
+                    plan.entry = round(pos.cost_cents / abs(held)) if pos else 50
+                    plan.leg = "dip" if plan.entry < 50 else "late"
+                self.fifteen_plans[m.ticker] = plan
+            status["markets"] += 1
+            if asset is not None and asset not in CRYPTO and in_futures_break(close):
+                plan.note = "futures daily break (5-6pm ET): skipped"
+                continue
+            elapsed = (now - plan.open_time).total_seconds()
+            if elapsed <= self.ws.fifteen_dip_seconds and plan.leg is None:
+                ticks = (
+                    self.price_feed.snapshot(PRODUCTS[asset])
+                    if asset is not None and self.price_feed is not None
+                    else ()
+                )
+                plan.trend = trend_from_ticks(
+                    ticks, now, self.ws.fifteen_trend_minutes, self.ws.fifteen_trend_strength
+                )
+            move = decide(plan, m, now, self.ws)
+            if move is None or self.mode == "log":
+                continue
+            await self._fifteen_order(plan, m, move, positions)
+        cutoff = now - timedelta(hours=1)
+        for t in [t for t, p in self.fifteen_plans.items() if p.close_time < cutoff]:
+            del self.fifteen_plans[t]
+        live = [p for p in self.fifteen_plans.values() if p.close_time > now]
+        status["open"] = sum(1 for p in live if p.count > 0)
+        status["plans"] = [
+            {
+                "ticker": p.ticker, "trend": p.trend, "leg": p.leg,
+                "side": p.side.value if p.side else None, "entry": p.entry,
+                "count": p.count, "note": p.note,
+                "min_left": round((p.close_time - now).total_seconds() / 60, 1),
+            }
+            for p in sorted(live, key=lambda p: p.close_time)
+        ]  # fmt: skip
+
+    async def _fifteen_order(
+        self, plan: Plan, m: Market, move: Move, positions: dict[str, int]
+    ) -> None:
+        action = Action.BUY if move.buy else Action.SELL
+        order = OrderRequest(
+            ticker=m.ticker,
+            action=action,
+            side=move.side,
+            count=move.count,
+            type=OrderType.LIMIT,
+            yes_price=move.price if move.side is Side.YES else None,
+            no_price=move.price if move.side is Side.NO else None,
+            time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+            exchange_index=m.exchange_index,
+        )
+        d = Decision(order=order, reason=move.reason, kind="entry" if move.buy else "exit",
+                     price=move.price)  # fmt: skip
+        filled, price = await self._execute(d, positions, m.event_ticker or m.ticker,
+                                            check_risk=False)  # fmt: skip
+        if not filled:
+            return
+        if move.buy:
+            plan.leg = "dip" if move.price <= self.ws.fifteen_dip_price else "late"
+            plan.side, plan.entry = move.side, price
+            plan.bought = plan.count = filled
+            plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
+        else:
+            plan.count -= filled
+            # Selling closes the trade without a settlement: log its result
+            # like one so the results table and CSV count it.
+            self.datalog.write("settle", ticker=m.ticker, result="sold",
+                               pnl=(price - plan.entry) * filled)  # fmt: skip
+            if plan.count <= 0:
+                plan.count, plan.done = 0, True
+
+    async def _fifteen_loop(self) -> None:
+        while self._running:
+            try:
+                await self.fifteen_cycle()
+            except Exception:
+                logger.exception("15-minute plan failed; continuing")
+                self.last_error = (
+                    f"{datetime.now(UTC):%H:%M:%S} UTC: {traceback.format_exc(limit=1)}"
+                )
+            await asyncio.sleep(self.ws.fifteen_poll_seconds)
+
     async def _fast_loop(self) -> None:
         while self._running:
             try:
@@ -1289,10 +1433,14 @@ class WeatherEngine:
         )
         n = 0
         fast_task: asyncio.Task[None] | None = None
-        if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices):
-            if self.ws.prices and self.price_feed is not None:
+        fifteen_task: asyncio.Task[None] | None = None
+        if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
+            if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
-            fast_task = asyncio.create_task(self._fast_loop(), name="sports-prices")
+            if self.ws.sports or self.ws.prices:
+                fast_task = asyncio.create_task(self._fast_loop(), name="sports-prices")
+            if self.ws.fifteen:
+                fifteen_task = asyncio.create_task(self._fifteen_loop(), name="fifteen")
         try:
             while self._running:
                 try:
@@ -1309,10 +1457,11 @@ class WeatherEngine:
                 await asyncio.sleep(self.ws.poll_interval)
         finally:
             self._running = False
-            if fast_task is not None:
-                fast_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await fast_task
+            for task in (fast_task, fifteen_task):
+                if task is not None:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
             if self.price_feed is not None:
                 await self.price_feed.stop()
             await self.aclose()

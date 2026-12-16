@@ -210,6 +210,7 @@ class FakeFeed:
 
 def test_fast_cycle_bets_sports_and_crypto(tmp_path: Path) -> None:
     eng = _engine(tmp_path, "paper", [], strategy="live")
+    eng.ws = eng.ws.model_copy(update={"fifteen": False})  # old rule for 15M
     eng.client = FakeKalshiAll()  # type: ignore[assignment]
     eng.espn = FakeEspn()
     eng.price_feed = FakeFeed()
@@ -247,6 +248,7 @@ def test_unlabelled_contract_type_is_inferred_from_strikes() -> None:
 
 def test_price_status_explains_skips(tmp_path: Path) -> None:
     eng = _engine(tmp_path, "paper", [], strategy="live")
+    eng.ws = eng.ws.model_copy(update={"fifteen": False})  # old rule for 15M
     k = FakeKalshiAll()
     close = k.closing[0].close_time
     # Decided, but Kalshi already asks 98c: too expensive.
@@ -278,3 +280,28 @@ def test_price_window_is_fifteen_minutes() -> None:
     from kalshi_bot.weather.settings import WeatherSettings
 
     assert WeatherSettings().price_window_seconds == 900
+
+
+def test_futures_break_window() -> None:
+    from kalshi_bot.weather.prices import in_futures_break
+
+    # Nov: New York is UTC-5. 5:15pm ET = 22:15 UTC.
+    assert in_futures_break(datetime(2026, 11, 25, 22, 15, tzinfo=UTC))
+    assert in_futures_break(datetime(2026, 11, 25, 21, 45, tzinfo=UTC))  # 4:45pm
+    assert not in_futures_break(datetime(2026, 11, 25, 23, 30, tzinfo=UTC))  # 6:30pm
+    assert not in_futures_break(datetime(2026, 11, 25, 16, 30, tzinfo=UTC))  # 11:30am
+
+
+def test_no_sports_bet_between_periods() -> None:
+    nba = LEAGUES["NBA"]
+    # The real loss: ESPN showed "0.0 - 4th" at 93-88 while it was really
+    # the break after the 3rd quarter.
+    g = _game((93, 88), 4, 0.0)
+    assert decided(nba, g) is None
+    assert decided(nba, _game((93, 88), 4, 3.0)) is not None
+
+
+def test_min_price_is_85() -> None:
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    assert WeatherSettings().live_min_price == 85
