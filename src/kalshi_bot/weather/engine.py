@@ -96,6 +96,7 @@ from kalshi_bot.weather.stations import (
     resolve_stations,
 )
 from kalshi_bot.weather.strategy import Budget, Decision, WeatherStrategy
+from kalshi_bot.weather.trend import PriceHistory, side_is_up, tag
 
 logger = get_logger(__name__)
 
@@ -226,6 +227,7 @@ class WeatherEngine:
         self._last_fifteen_settle = float("-inf")
         self._last_market_record = float("-inf")
         self.market_log = MarketLog(self.data_dir)
+        self.price_history = PriceHistory(self.data_dir / "price_history.json")
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -1374,6 +1376,8 @@ class WeatherEngine:
                 if asset is not None and self.price_feed is not None
                 else ()
             )
+            if asset is not None and ticks and (now - ticks[-1].timestamp).total_seconds() <= 30:
+                self.price_history.update(asset, ticks[-1].timestamp, ticks[-1].price)
             self._record_sample(plan, m, ticks, now, left)
             if elapsed <= self.ws.fifteen_dip_seconds and plan.leg is None:
                 plan.trend = trend_from_ticks(
@@ -1386,6 +1390,7 @@ class WeatherEngine:
         await self._check_watch(now)
         await self._settle_fifteen(now)
         await self._record_markets(now)
+        self.price_history.save(now)
         cutoff = now - timedelta(hours=1)
         for t in [t for t, p in self.fifteen_plans.items() if p.close_time < cutoff]:
             del self.fifteen_plans[t]
@@ -1444,6 +1449,8 @@ class WeatherEngine:
         plan.comeback = {
             "side": side.value, "price": ask, "contracts": n, "secs_left": round(left),
             "moves": round(z, 2), "fee": fee_cents(ask, n, ws.fee_rate),
+            **tag(self.price_history.trends(plan.asset, self.now_fn()),
+                  side_is_up(contract_kind(m), side.value)),
         }  # fmt: skip
         logger.info("COMEBACK TEST %s: %s x%d @ %dc, %.2f moves behind, %ds left",
                     plan.ticker, side.value, n, ask, z, left)  # fmt: skip
@@ -1501,6 +1508,10 @@ class WeatherEngine:
             return
         if move.buy:
             plan.entry_sep = plan.sep_now
+            plan.trend_tag = tag(
+                self.price_history.trends(plan.asset, self.now_fn()),
+                side_is_up(contract_kind(m), move.side.value),
+            )
             plan.leg = "dip" if move.price <= self.ws.fifteen_dip_price else "late"
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
@@ -1560,6 +1571,10 @@ class WeatherEngine:
             entry_moves=None if plan.entry_sep is None or plan.entry_sep[0] is None
             else round(plan.entry_sep[0], 2),
             entry_pct=None if plan.entry_sep is None else round(plan.entry_sep[1], 4),
+            pnl=None if result is None else
+            (100 - plan.entry if plan.side.value == result else -plan.entry) * plan.bought
+            - plan.entry_fee,
+            **(plan.trend_tag or {}),
         )  # fmt: skip
 
     def _save_watch(self) -> None:

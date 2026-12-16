@@ -396,15 +396,16 @@ r();setInterval(r,15000);
 
 COMEBACK_COLS = [
     "t", "ticker", "side", "price", "contracts", "moves", "secs_left", "fee", "result", "won",
-    "pnl",
+    "pnl", "trend_1h", "with_1h", "trend_4h", "with_4h",
 ]  # fmt: skip
 SEPARATION_COLS = [
     "ticker", "asset", "checkpoint", "secs_left", "price", "line", "pct", "z", "ahead",
     "leader_ask", "yes_bid", "yes_ask", "result", "leader_won",
 ]  # fmt: skip
 PATH_COLS = [
-    "t", "ticker", "method", "side", "paid", "contracts", "result", "won", "lowest",
-    "lowest_secs_left", "highest", "path",
+    "t", "ticker", "method", "side", "paid", "contracts", "result", "won", "pnl", "lowest",
+    "lowest_secs_left", "highest", "entry_moves", "entry_pct", "trend_1h", "with_1h",
+    "trend_4h", "with_4h", "path",
 ]  # fmt: skip
 STOPCHECK_COLS = [
     "t", "ticker", "exit", "side", "contracts", "paid", "sold_at", "result",
