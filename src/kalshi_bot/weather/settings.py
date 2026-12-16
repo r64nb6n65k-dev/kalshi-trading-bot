@@ -165,6 +165,11 @@ class WeatherSettings(BaseModel):
     fifteen_late_with_trend: bool = Field(
         default=True, description="Skip 95c buys that go against the 1-hour trend."
     )
+    fifteen_late_require_feed: bool = Field(
+        default=True,
+        description="Only buy at 95c where the bot has a live price (can measure separation). "
+        "Skips Brent, platinum, palladium, Top crypto, S&P and anything else without a feed.",
+    )
     fifteen_use_stop_loss: bool = Field(
         default=False, description="Off: 95c trades ride to the end (price path is recorded)."
     )

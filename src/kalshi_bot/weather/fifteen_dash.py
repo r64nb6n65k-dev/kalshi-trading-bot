@@ -333,7 +333,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
                 else ""
             )
             + ("; only with the 1-hour trend" if engine.ws.fifteen_late_with_trend else "")
-            + ("; no currencies or rates" if engine.ws.fifteen_late_skip else ""),
+            + ("; no currencies or rates" if engine.ws.fifteen_late_skip else "")
+            + ("; only markets with a price feed" if engine.ws.fifteen_late_require_feed else ""),
         },
     }
 

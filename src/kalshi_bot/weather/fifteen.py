@@ -135,6 +135,8 @@ def _size(stake_cents: int, price: int, available: int | None) -> int:
 def late_filter(plan: Plan, side: Side, ws: WeatherSettings) -> str | None:
     """Why a 95c buy of ``side`` should be skipped, or None to go ahead."""
     z = plan.sep_now[0] if plan.sep_now else None
+    if ws.fifteen_late_require_feed and z is None:
+        return "no live price for this market (can't measure separation): skip"
     if ws.fifteen_late_min_moves and z is not None and z < ws.fifteen_late_min_moves:
         return f"{side.value.upper()} at 95c but only {z:.1f} moves from the line: skip"
     if ws.fifteen_late_with_trend and plan.trend_1h:
