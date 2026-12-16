@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from kalshi_bot.weather.fees import fee_cents
 from kalshi_bot.weather.fifteen import is_fifteen
 from kalshi_bot.weather.separation import grid
+from kalshi_bot.weather.trend import split
 
 if TYPE_CHECKING:
     from kalshi_bot.weather.engine import WeatherEngine
@@ -236,6 +237,20 @@ def comeback_summary(rows: list[dict[str, Any]], engine: WeatherEngine) -> dict[
     }  # fmt: skip
 
 
+def trend_check(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """95c trades and comeback tests, split by 1h / 4h trend (record only)."""
+    late = [
+        r for r in rows
+        if r.get("type") == "path" and r.get("method") == "95c" and r.get("won") is not None
+        and "with_1h" in r
+    ]  # fmt: skip
+    cb = [r for r in rows if r.get("type") == "comeback" and "with_1h" in r]
+    return {
+        name: {w: split(group, f"with_{w}") for w in ("1h", "4h")}
+        for name, group in (("late", late), ("comeback", cb))
+    } | {"late_n": len(late), "comeback_n": len(cb)}
+
+
 def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     from kalshi_bot.weather.dashboard import recent_rows
 
@@ -295,6 +310,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "stop_lab": stop_lab(rows),
         "separation": grid(engine.market_log.read()),
         "comeback": comeback_summary(rows, engine),
+        "trend_check": trend_check(rows),
         "stop_on": engine.ws.fifteen_use_stop_loss,
         "waiting_checks": len(engine.fifteen_watch),
         "open": open_bets,
@@ -360,6 +376,9 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div class=g id=today></div>
 <h2>By method (all time)</h2>
 <div class=g id=methods></div>
+<h2>Trend check: with or against the 1-hour and 4-hour trend</h2>
+<div class=sub>Record only: nothing is filtered. Each trade is tagged with the direction the price moved over the last hour and last 4 hours when it was bought.</div>
+<div id=trend></div>
 <h2>Comeback test (paper, kept separate)</h2>
 <div class=sub id=cbnote></div>
 <div class=g id=cbcards></div>
@@ -426,6 +445,14 @@ function render(d){
       `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
     card('95¢ method',signed(ms['95¢'].pnl_cents),
       `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  const TC=d.trend_check||{};
+  const ttable=(title,data,n)=>`<div class=c style="overflow-x:auto;margin-bottom:8px"><div class=k>${title} · ${n} finished</div>`+
+    (n?'<table><tr><th></th><th>Trades</th><th>Won</th><th>Win %</th><th>Profit</th></tr>'+
+    ['1h','4h'].map(w=>`<tr><td colspan=5 class=dim style="padding-top:10px">${w==='1h'?'1-hour':'4-hour'} trend</td></tr>`+
+      data[w].map(g=>`<tr><td>${g.label}</td><td>${g.trades}</td><td>${g.won}</td>`+
+        `<td>${g.trades?Math.round(100*g.won/g.trades)+'%':'—'}</td><td class=${cls(g.pnl_cents)}>${g.trades?signed(g.pnl_cents):'—'}</td></tr>`).join('')).join('')+'</table>'
+    :'<div class=empty>Fills in as trades finish. The 4-hour trend needs the bot running 4 hours first.</div>')+'</div>';
+  $('trend').innerHTML=TC.late?ttable('95¢ trades',TC.late,TC.late_n)+ttable('Comeback test',TC.comeback,TC.comeback_n):'';
   const C=d.comeback||{recent:[]};
   $('cbnote').innerHTML=`Buys the side that is <b>behind</b>: ${esc(C.rule||'')}. Held to the end. `+
     `Not counted in the totals above.`+(C.on?'':' <b>(switched off)</b>');

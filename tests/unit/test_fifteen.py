@@ -421,3 +421,70 @@ def test_comeback_skips_too_far_or_too_expensive() -> None:
     assert p.comeback is None  # DOWN costs 30c: too expensive
     WeatherEngine._comeback_check(eng_like, p, mkt(84, 86), 1.0, "yes", 5)  # type: ignore[arg-type]
     assert p.comeback is None  # last 10 seconds
+
+
+def test_price_history_trends(tmp_path: Path) -> None:
+    from kalshi_bot.weather.trend import PriceHistory, side_is_up, split, tag
+
+    h = PriceHistory(tmp_path / "ph.json")
+    start = OPEN - timedelta(hours=4, minutes=5)
+    for i in range(250):  # one price a minute, rising 1 per minute
+        h.update("BTC", start + timedelta(minutes=i), 100_000.0 + i)
+    now = start + timedelta(minutes=249)
+    one = h.change("BTC", now, 60)
+    assert one is not None and one > 0
+    t = h.trends("BTC", now)
+    assert t["1h"] and t["4h"] and t["4h"] > t["1h"]
+    assert h.trends("ETH", now) == {"1h": None, "4h": None}
+    h.save(now)
+    again = PriceHistory(tmp_path / "ph.json")  # survives a restart
+    assert again.change("BTC", now, 60) == one
+    assert side_is_up("greater", "yes") is True and side_is_up("greater", "no") is False
+    assert side_is_up(None, "yes") is None
+    tg = tag(t, side_is_up("greater", "no"))  # betting DOWN in an up-trend
+    assert tg["with_1h"] is False and tg["with_4h"] is False
+    rows = [
+        {"with_1h": True, "won": True, "pnl": 50},
+        {"with_1h": False, "won": False, "pnl": -950},
+        {"with_1h": None, "won": True, "pnl": 5},
+    ]
+    s = split(rows, "with_1h")
+    assert [g["trades"] for g in s] == [1, 1, 1] and s[1]["pnl_cents"] == -950
+
+
+def test_trades_are_tagged_with_trend(tmp_path: Path) -> None:
+    from kalshi_bot.weather.dashboard import recent_rows
+    from kalshi_bot.weather.fifteen_dash import build_fifteen_data
+
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    for i in range(70):  # an hour of rising BTC prices
+        eng.price_history.update("BTC", at(-60 + i), 99_000.0 + 10 * i)
+
+    def run(minute: float, yb: int, ya: int) -> None:
+        eng.client.m = mkt(yb, ya)
+        eng.client.m.floor_strike, eng.client.m.strike_type = 99_900.0, "greater"
+        eng.price_feed.now = at(minute)
+        eng.now_fn = lambda: at(minute)
+        asyncio.run(eng.fifteen_cycle())
+
+    run(1.0, 48, 52)
+    run(11.0, 94, 95)  # 95c buy of UP, with the 1h up-trend
+    run(12.0, 97, 98)
+    plan = eng.fifteen_plans[TICKER]
+    assert plan.trend_tag is not None and plan.trend_tag["with_1h"] is True
+    assert plan.trend_tag["with_4h"] is None  # not 4 hours of history yet
+
+    async def settled(ticker: str) -> Market:
+        r = mkt(99, 100)
+        r.result = "yes"
+        return r
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng._last_fifteen_settle = float("-inf")
+    asyncio.run(eng._settle_fifteen(CLOSE + timedelta(seconds=30)))
+    (row,) = recent_rows(eng.datalog.dir, {"path"})
+    assert row["with_1h"] is True and row["pnl"] > 0
+    tc = build_fifteen_data(eng)["trend_check"]
+    assert tc["late_n"] == 1 and tc["late"]["1h"][0]["won"] == 1
+    assert tc["late"]["4h"][2]["trades"] == 1  # "no trend data" for 4h

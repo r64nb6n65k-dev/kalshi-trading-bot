@@ -72,6 +72,7 @@ class Plan:
     entry_sep: tuple[float | None, float, str] | None = None
     recorded: bool = False
     comeback: dict[str, Any] | None = None  # the test buy of the trailing side
+    trend_tag: dict[str, Any] | None = None  # 1h / 4h trend when we bought
 
 
 @dataclass(slots=True)
