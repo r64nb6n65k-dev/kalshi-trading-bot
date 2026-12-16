@@ -17,6 +17,7 @@ OPEN = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)  # 10:00 AM Eastern
 CLOSE = OPEN + timedelta(minutes=15)
 TICKER = "KXBTC15M-26DEC161015-15"
 WS = WeatherSettings()
+WS_STOP = WS.model_copy(update={"fifteen_use_stop_loss": True})
 
 
 def mkt(yes_bid: int, yes_ask: int, size: int = 10_000) -> Market:
@@ -100,15 +101,17 @@ def test_late_method_only_if_25c_never_touched() -> None:
 def test_late_stop_loss() -> None:
     p = plan()
     p.leg, p.side, p.entry, p.bought, p.count = "late", Side.YES, 95, 1052, 1052
-    assert decide(p, mkt(90, 92), at(12), WS) is None  # ride
-    stop = decide(p, mkt(85, 88), at(12), WS)
+    assert decide(p, mkt(90, 92), at(12), WS_STOP) is None  # ride
+    stop = decide(p, mkt(85, 88), at(12), WS_STOP)
     assert stop is not None and not stop.buy and stop.price == 85
+    # Default: stop loss off, ride to the end whatever the price does.
+    assert decide(p, mkt(40, 45), at(12), WS) is None
 
 
 def test_sell_size_limited_by_buyers() -> None:
     p = plan()
     p.leg, p.side, p.entry, p.bought, p.count = "late", Side.YES, 95, 1052, 1052
-    stop = decide(p, mkt(80, 88, size=300), at(12), WS)
+    stop = decide(p, mkt(80, 88, size=300), at(12), WS_STOP)
     assert stop is not None and stop.count == 300
 
 
@@ -179,6 +182,7 @@ def test_engine_dip_buy_then_take_profit(tmp_path: Path) -> None:
 
 def test_engine_late_buy_then_stop(tmp_path: Path) -> None:
     eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"fifteen_use_stop_loss": True})
     _run(eng, at(1.0), 48, 52)
     _run(eng, at(11.0), 94, 95)  # buy 1052 YES at 95c
     assert eng.ledger.positions[TICKER].count == 1052
@@ -239,6 +243,7 @@ def test_stop_loss_checked_against_final_result(tmp_path: Path) -> None:
     from kalshi_bot.weather.fifteen_dash import build_fifteen_data
 
     eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"fifteen_use_stop_loss": True})
     eng.ws = eng.ws.model_copy(update={"weather": False})
     _run(eng, at(1.0), 48, 52)
     _run(eng, at(11.0), 94, 95)  # buy 1052 UP at 95c
@@ -290,3 +295,38 @@ def test_fifteen_bets_settle_right_after_close(tmp_path: Path) -> None:
     asyncio.run(eng._settle_fifteen(CLOSE + timedelta(seconds=30)))
     assert TICKER not in eng.ledger.positions
     assert eng.ledger.realized_cents > 0  # won: 5c x 1052 minus the fee
+
+
+def test_no_stop_by_default_and_price_path_feeds_the_stop_lab(tmp_path: Path) -> None:
+    from kalshi_bot.weather.dashboard import recent_rows
+    from kalshi_bot.weather.fifteen_dash import build_fifteen_data
+
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    _run(eng, at(1.0), 48, 52)
+    _run(eng, at(11.0), 94, 95)  # buy 1052 UP at 95c
+    _run(eng, at(12.0), 70, 75)  # dips hard: no stop, keep holding
+    _run(eng, at(13.0), 82, 84)
+    _run(eng, at(14.0), 97, 98)
+    assert eng.ledger.positions[TICKER].count == 1052
+
+    async def settled(ticker: str) -> Market:
+        m = mkt(99, 100)
+        m.result = "yes"
+        return m
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng._last_fifteen_settle = float("-inf")
+    asyncio.run(eng._settle_fifteen(CLOSE + timedelta(seconds=30)))
+    (row,) = recent_rows(eng.datalog.dir, {"path"})
+    assert row["won"] is True and row["lowest"] == 70 and row["lowest_secs_left"] == 180
+    assert [b for _, b in row["path"]] == [70, 82, 97]
+    d = build_fifteen_data(eng)
+    lab = {lv["level"]: lv for lv in d["stop_lab"]["levels"]}
+    assert d["stop_lab"]["trades"] == 1
+    # A stop at 85c would have sold at 70c a trade that went on to win.
+    assert lab[85]["stopped"] == 1 and lab[85]["won_anyway"] == 1
+    assert lab[85]["effect_cents"] == (70 - 95) * 1052 - 5 * 1052
+    assert lab[60]["stopped"] == 0
+    assert d["closed"][0]["lowest"] == 70 and len(d["closed"][0]["path"]) == 3
+    assert "no stop loss" in d["settings"]["late"]

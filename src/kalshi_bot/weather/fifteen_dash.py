@@ -82,7 +82,7 @@ def build_trades(
             "ticker": ticker, "name": market_name(ticker), "ends": _clock(window_end(ticker)),
             "method": "", "side": "", "bought": 0, "cost": 0, "sold": 0, "sold_cents": 0,
             "fees": 0, "gross": 0, "exits": [], "settled": None, "t": r.get("t"),
-            "if_held": None,
+            "if_held": None, "path": [], "lowest": None, "lowest_secs_left": None,
         })  # fmt: skip
         if r.get("type") == "order":
             n, price = int(r.get("filled") or 0), int(r.get("fill_price") or 0)
@@ -102,6 +102,10 @@ def build_trades(
                 t["sold_cents"] += n * price
                 kind = reason.split(":")[0].split(",")[0]
                 t["exits"].append(f"{n} @ {price}¢ ({kind})")
+        elif r.get("type") == "path":
+            t["path"] = r.get("path") or []
+            t["lowest"] = r.get("lowest")
+            t["lowest_secs_left"] = r.get("lowest_secs_left")
         elif r.get("type") == "stopcheck":
             t["if_held"] = {
                 "won": bool(r.get("would_have_won")),
@@ -163,11 +167,48 @@ def sell_checks(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return out
 
 
+STOP_LEVELS = (90, 85, 80, 75, 70, 60, 50, 40, 30)
+
+
+def stop_lab(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """What each stop level would have done to the 95c trades held to the end.
+
+    A stop sells at the first recorded bid at or below the level (so a price
+    that jumps from 90c to 60c sells at 60c, like a real stop would).
+    """
+    trades = [
+        r for r in rows
+        if r.get("type") == "path" and r.get("method") == "95c" and r.get("won") is not None
+        and r.get("path")
+    ]  # fmt: skip
+    levels = []
+    for level in STOP_LEVELS:
+        stopped = won_anyway = effect = 0
+        for r in trades:
+            n, paid = int(r.get("contracts") or 0), int(r.get("paid") or 0)
+            hit = next((bid for _, bid in r["path"] if bid <= level), None)
+            if hit is None:
+                continue
+            stopped += 1
+            won_anyway += 1 if r["won"] else 0
+            held = (100 - paid if r["won"] else -paid) * n
+            effect += (hit - paid) * n - held
+        levels.append({"level": level, "stopped": stopped, "won_anyway": won_anyway,
+                       "effect_cents": effect})  # fmt: skip
+    return {
+        "trades": len(trades),
+        "won": sum(1 for r in trades if r["won"]),
+        "levels": levels,
+    }
+
+
 def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     from kalshi_bot.weather.dashboard import recent_rows
 
     now = datetime.now(UTC)
-    rows = recent_rows(engine.datalog.dir, {"order", "settle", "stopcheck"}, max_files=10_000)
+    rows = recent_rows(
+        engine.datalog.dir, {"order", "settle", "stopcheck", "path"}, max_files=10_000
+    )
     held = {t: p for t, p in engine.ledger.positions.items() if is_fifteen(t)}
     trades = build_trades(rows, set(held), engine.ws.fee_rate)
     today = now.astimezone(SHOW_TZ).date().isoformat()
@@ -217,6 +258,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "methods": {m: _tally([t for t in trades if t["method"] == m]) for m in ("25¢", "95¢")},
         "in_play_cents": sum(b["cost_cents"] for b in open_bets),
         "sell_checks": sell_checks(rows),
+        "stop_lab": stop_lab(rows),
+        "stop_on": engine.ws.fifteen_use_stop_loss,
         "waiting_checks": len(engine.fifteen_watch),
         "open": open_bets,
         "closed": [t for t in trades if t["status"] != "open"][:60],
@@ -225,7 +268,12 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             "dip": f"${engine.ws.fifteen_dip_stake_cents / 100:,.0f} at "
             f"{engine.ws.fifteen_dip_price}¢ or less, sell at {engine.ws.fifteen_take_profit}¢",
             "late": f"${engine.ws.fifteen_late_stake_cents / 100:,.0f} at "
-            f"{engine.ws.fifteen_late_price}¢, stop at {engine.ws.fifteen_stop_loss}¢",
+            f"{engine.ws.fifteen_late_price}¢, "
+            + (
+                f"stop at {engine.ws.fifteen_stop_loss}¢"
+                if engine.ws.fifteen_use_stop_loss
+                else "no stop loss (ride to the end)"
+            ),
         },
     }
 
@@ -261,6 +309,10 @@ margin-bottom:6px;display:flex;justify-content:space-between;gap:10px;align-item
 margin-left:4px;vertical-align:1px}
 .UP,.YES{background:#3fb95026;color:var(--good)}.DOWN,.NO{background:#f8514926;color:var(--bad)}
 .m{background:#1f6feb33;color:var(--link)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:7px 6px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+td:first-child,th:first-child{text-align:left}th{color:var(--dim);font-weight:500;font-size:12px}
+svg.spark{display:block;width:100%;height:56px;margin-top:6px}
 .won{border-left:4px solid var(--good)}.lost{border-left:4px solid var(--bad)}
 .sold{border-left:4px solid var(--warn)}.open{border-left:4px solid var(--link)}
 a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
@@ -272,6 +324,9 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div class=g id=today></div>
 <h2>By method (all time)</h2>
 <div class=g id=methods></div>
+<h2>Where should the stop loss go?</h2>
+<div class=sub id=labnote></div>
+<div class=c style="overflow-x:auto"><table id=lab></table></div>
 <h2>Did selling early help?</h2>
 <div class=sub>For every trade sold before the end, the bot checks how the market finished.</div>
 <div class=g id=checks></div>
@@ -285,6 +340,7 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div class=sub><a href="/download/trades.csv">trades.csv</a> ·
 <a href="/download/settlements.csv">settlements.csv</a> ·
 <a href="/download/stopcheck.csv">stopcheck.csv</a> ·
+<a href="/download/paths.csv">price paths.csv</a> ·
 <a href="/classic">old dashboard</a></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -295,6 +351,19 @@ const cls=c=>c>0?'pos':c<0?'neg':'';
 const card=(k,v,small,c)=>`<div class=c><div class=k>${k}</div>`+
 `<div class="v ${c||''}">${v}</div>${small?`<div class=small>${small}</div>`:''}</div>`;
 const pill=(s,c)=>s?`<span class="pill ${c||s}">${esc(s)}</span>`:'';
+// Our side's price from entry to the end: dashed = price paid, red = 85c.
+function spark(path,paid){
+  if(!path||path.length<2)return '';
+  const W=300,H=56,t0=path[0][0],t1=path[path.length-1][0],span=Math.max(t0-t1,1);
+  const lo=Math.min(paid,85,...path.map(p=>p[1]))-3,hi=100,y=v=>H-2-(v-lo)/(hi-lo)*(H-4);
+  const x=s=>(t0-s)/span*W;
+  const pts=path.map(p=>`${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join(' ');
+  return `<svg class=spark viewBox="0 0 ${W} ${H}" preserveAspectRatio=none>`+
+    `<line x1=0 x2=${W} y1=${y(paid)} y2=${y(paid)} stroke="#8b949e" stroke-dasharray="4 4" stroke-width=1 vector-effect=non-scaling-stroke />`+
+    `<line x1=0 x2=${W} y1=${y(85)} y2=${y(85)} stroke="#f85149" stroke-opacity=.5 stroke-width=1 vector-effect=non-scaling-stroke />`+
+    `<polyline points="${pts}" fill=none stroke="#58a6ff" stroke-width=2 vector-effect=non-scaling-stroke /></svg>`;
+}
+const mins=s=>s==null?'':(s>=60?(s/60).toFixed(1)+' min':s+'s')+' left';
 function render(d){
   $('mode').textContent=d.mode==='live'?'REAL MONEY':'PAPER MONEY';
   $('mode').className='badge'+(d.mode==='live'?' live':'');
@@ -312,6 +381,13 @@ function render(d){
       `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
     card('95¢ method',signed(ms['95¢'].pnl_cents),
       `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  const L=d.stop_lab||{levels:[]};
+  $('labnote').innerHTML=(d.stop_on?'Stop loss is <b>ON</b>. ':'Stop loss is <b>OFF</b>: 95¢ trades ride to the end. ')+
+    (L.trades?`Based on ${L.trades} finished 95¢ trades (${L.won} won). For each stop level: how many trades it would have sold, how many of those would have won anyway, and the money versus no stop.`:
+    'Fills in as 95¢ trades finish. The bot records their price every 3 seconds.');
+  $('lab').innerHTML=L.trades?'<tr><th>Stop at</th><th>Would sell</th><th>Won anyway</th><th>vs. no stop</th></tr>'+
+    L.levels.map(l=>`<tr><td>${l.level}¢</td><td>${l.stopped}</td><td>${l.won_anyway}</td>`+
+    `<td class=${cls(l.effect_cents)}>${l.stopped?signed(l.effect_cents):'—'}</td></tr>`).join(''):'';
   const ck=Object.entries(d.sell_checks||{});
   $('checks').innerHTML=(ck.length?ck.map(([k,x])=>card(k.charAt(0).toUpperCase()+k.slice(1),
     (x.helped_cents>=0?'Saved ':'Cost ')+money(Math.abs(x.helped_cents)),
@@ -328,7 +404,8 @@ function render(d){
   $('closed').innerHTML=d.closed.length?d.closed.map(t=>
     `<div class="row ${t.status}"><div class=l><div class=t>${esc(t.name)}${pill(t.side)}${pill(t.method,'m')}</div>`+
     `<div class=d>Bought ${t.bought} @ ${t.paid}¢ · ends ${esc(t.ends)}</div>`+
-    `<div class=d>${esc(t.result)}</div>`+(t.if_held?`<div class=d>If held: would have `+
+    `<div class=d>${esc(t.result)}${t.lowest!=null?` · lowest ${t.lowest}¢ (${mins(t.lowest_secs_left)})`:''}</div>`+
+    spark(t.path,t.paid)+(t.if_held?`<div class=d>If held: would have `+
     `<b class=${t.if_held.won?'pos':'neg'}>${t.if_held.won?'WON':'LOST'}</b> (${signed(t.if_held.if_held_cents)}) · `+
     `selling ${t.if_held.helped_cents>=0?'saved':'cost'} ${money(Math.abs(t.if_held.helped_cents))}</div>`:'')+'</div>'+
     `<div class="r t ${cls(t.pnl)}">${signed(t.pnl)}</div></div>`

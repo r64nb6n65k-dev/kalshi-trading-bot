@@ -16,8 +16,8 @@ Method 1, the 25c dip (first 2 minutes only, $100):
 Method 2, the 95c finish (last 5 minutes, $1,000), only for markets that
 never touched 25c in their first 2 minutes:
   * Buy whichever side is offered at 95c.
-  * Sell if our side's bid falls to 85c (stop loss); otherwise hold to
-    settlement.
+  * Hold to settlement. (A stop loss at 85c exists but is switched off
+    while we study the recorded price paths: ``fifteen_use_stop_loss``.)
 
 The trend is read from the 15 minutes leading in, not just the first 2:
 inside the same 2 minutes an up-move pushes the up side towards 99c, never
@@ -28,7 +28,7 @@ down to 25c, so "dip in an up-trend" can only mean the bigger trend.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from kalshi_bot.exchange.models import Market, Side
@@ -61,6 +61,8 @@ class Plan:
     done: bool = False  # traded and fully sold: nothing more in this market
     note: str = ""
     bid: int | None = None  # latest bid for the side we hold
+    # Our side's bid every check while we hold: (seconds left, bid).
+    path: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -127,6 +129,8 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
     if plan.count > 0 and plan.side is not None:
         _, _, bid, bid_size = quotes(m, plan.side)
         plan.bid = bid
+        if bid:
+            plan.path.append((round(left), bid))
         if not bid:
             plan.note = "holding: no buyers right now"
             return None
@@ -143,7 +147,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
                                 f"profitable exit at {bid}c (paid {plan.entry}c)")  # fmt: skip
             plan.note = f"holding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
         else:
-            if bid <= ws.fifteen_stop_loss:
+            if ws.fifteen_use_stop_loss and bid <= ws.fifteen_stop_loss:
                 return Move(False, plan.side, bid, n, f"stop loss: bid {bid}c <= "
                             f"{ws.fifteen_stop_loss}c (paid {plan.entry}c)")  # fmt: skip
             plan.note = f"riding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
