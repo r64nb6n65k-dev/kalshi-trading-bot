@@ -127,6 +127,9 @@ class WeatherSettings(BaseModel):
     fifteen_poll_seconds: float = Field(default=3.0, gt=0)
     fifteen_trend_minutes: float = Field(default=15.0, gt=0)
     fifteen_trend_strength: float = Field(default=0.6, gt=0, le=1)
+    fifteen_dip: bool = Field(
+        default=False, description="The 25c method (off since Dec 16: -$345.89 that morning)."
+    )
     fifteen_dip_seconds: float = Field(default=120.0, ge=0)
     fifteen_dip_price: int = Field(default=25, ge=1, le=99)
     fifteen_dip_stake_cents: int = Field(default=10_000, gt=0)

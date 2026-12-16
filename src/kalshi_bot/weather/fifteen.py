@@ -184,7 +184,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
         return None
 
     # --- method 1: the 25c dip, first 2 minutes ---------------------------
-    if elapsed <= ws.fifteen_dip_seconds:
+    if ws.fifteen_dip and elapsed <= ws.fifteen_dip_seconds:
         for side in (Side.YES, Side.NO):
             ask, ask_size, _, _ = quotes(m, side)
             if not ask or ask > ws.fifteen_dip_price:
@@ -204,7 +204,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
             plan.note = f"watching first 2 min (trend {plan.trend})"
         return None
 
-    if plan.touched_25:
+    if ws.fifteen_dip and plan.touched_25:
         plan.note = "touched 25c early but no trade: sitting this one out"
         return None
 

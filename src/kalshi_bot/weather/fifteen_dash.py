@@ -317,7 +317,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "closed": [t for t in trades if t["status"] != "open"][:60],
         "markets": markets,
         "settings": {
-            "dip": f"${engine.ws.fifteen_dip_stake_cents / 100:,.0f} at "
+            "dip": ("SWITCHED OFF · " if not engine.ws.fifteen_dip else "")
+            + f"${engine.ws.fifteen_dip_stake_cents / 100:,.0f} at "
             f"{engine.ws.fifteen_dip_price}¢ or less, sell at {engine.ws.fifteen_take_profit}¢",
             "late": f"${engine.ws.fifteen_late_stake_cents / 100:,.0f} at "
             f"{engine.ws.fifteen_late_price}¢, "

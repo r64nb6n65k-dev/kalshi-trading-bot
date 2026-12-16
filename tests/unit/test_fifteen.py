@@ -16,7 +16,7 @@ from tests.unit.test_weather_engine import _engine
 OPEN = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)  # 10:00 AM Eastern
 CLOSE = OPEN + timedelta(minutes=15)
 TICKER = "KXBTC15M-26DEC161015-15"
-WS = WeatherSettings()
+WS = WeatherSettings(fifteen_dip=True)  # most tests exercise the 25c method too
 WS_STOP = WS.model_copy(update={"fifteen_use_stop_loss": True})
 
 
@@ -147,6 +147,7 @@ class FakeFeed:
 
 def _eng15(tmp_path: Path, rising: bool = True):  # type: ignore[no-untyped-def]
     eng = _engine(tmp_path, "paper", [], strategy="live")
+    eng.ws = eng.ws.model_copy(update={"fifteen_dip": True})
     eng.client = FakeKalshi15()  # type: ignore[assignment]
     eng.price_feed = FakeFeed(rising)
     return eng
@@ -519,3 +520,14 @@ def test_95c_filters() -> None:
                                 "fifteen_late_skip": []})  # fmt: skip
     assert decide(Plan("KXEURUSD15M-26DEC161015-30", OPEN, CLOSE, None), mkt(94, 95), at(11), off)
     assert late_filter(p, Side.YES, off) is None
+
+
+def test_25c_method_off_by_default() -> None:
+    off = WeatherSettings()
+    assert off.fifteen_dip is False
+    p = plan("choppy")
+    assert decide(p, mkt(23, 25), at(1), off) is None  # no 25c buy
+    assert not p.touched_25
+    p.touched_25 = True  # even if it touched 25c early, the 95c method still runs
+    buy = decide(p, mkt(94, 95), at(11), off)
+    assert buy is not None and buy.price == 95
