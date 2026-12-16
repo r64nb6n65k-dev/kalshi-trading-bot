@@ -144,13 +144,18 @@ class WeatherSettings(BaseModel):
     fifteen_late: bool = Field(default=False, description="The 95c method (replaced by momentum).")
     # --- the owner's two setups (setups.py) ---------------------------------
     setup_max_trades: int = Field(default=3, ge=1, description="Trades per market, max.")
+    setup_markets: list[str] = Field(
+        default=["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE", "NEAR", "ZEC"],
+        description="Series (without KX/15M) the setups trade: crypto only. Empty = every market.",
+    )
     setup_no_entry_seconds: float = Field(default=60.0, ge=0)
     setup_exit_seconds: float = Field(default=15.0, ge=0, description="Close out before the end.")
     scalp: bool = Field(default=True)
     scalp_window_seconds: float = Field(default=180.0, gt=0)
     scalp_swing: int = Field(default=15, ge=1)
     scalp_min_swings: int = Field(default=3, ge=1)
-    scalp_max_price: int = Field(default=30, ge=1, le=99)
+    scalp_min_price: int = Field(default=15, ge=1, le=99, description="No lottery tickets.")
+    scalp_max_price: int = Field(default=30, ge=1, le=99)  # Dec 16 replay: 30 beat 35-50
     scalp_take_profit: int = Field(default=8, ge=1)
     scalp_bail: int = Field(default=15, ge=1)
     scalp_stake_cents: int = Field(default=10_000, gt=0)
@@ -163,7 +168,8 @@ class WeatherSettings(BaseModel):
     momo_max_price: int = Field(default=92, ge=1, le=99)
     momo_take_profit: int = Field(default=98, ge=1, le=99)
     momo_bail: int = Field(default=25, ge=1)
-    momo_slow_moves: float = Field(default=0.0, description="Exit when the last 30s gain <= this.")
+    momo_slow_moves: float = Field(default=0.0, description="Exit when the recent gain <= this.")
+    momo_slow_seconds: int = Field(default=60, description="Look-back for 'slowed' (30 or 60).")
     momo_stake_cents: int = Field(default=100_000, gt=0)
     # Comeback test: in the last 5 minutes, buy the side that is BEHIND when it
     # is 0.5-2 moves behind and costs 20c or less. Recorded separately (not in

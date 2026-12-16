@@ -1,18 +1,19 @@
 """Two trading setups modelled on how the owner trades these markets by hand.
 
 Both always get out before the end. Neither rides to settlement.
+Crypto markets only (setup_markets).
 
 Chop scalp: the Kalshi price is bouncing all over.
   * "Choppy" = in the last 3 minutes the price made at least 3 swings of
     15c or more (up, down, up...).
-  * Buy whichever side dips to 30c or less, sell at +8c, bail 15c below.
+  * Buy the cheaper side if it costs 15-30c, sell at +8c, bail 15c below.
 
 Momentum ride: the real price is clearly running one way.
   * Over the last minute the price moved at least 1.5 normal one-minute
     moves, at least 60% of the ticks went that way, volume is at least 1.3x
     its normal pace, and the price is 0.75+ moves clear of the line.
   * Buy the side it's running toward at 80-92c.
-  * Sell when the last 30 seconds go flat or turn against us, or at 98c;
+  * Sell when the last 60 seconds go flat or turn against us, or at 98c;
     bail 25c below what we paid.
 
 The numbers came from the owner's description and were adjusted with the
@@ -75,6 +76,7 @@ def momentum(
     move60 = price - last[0].price
     half = [t for t in last if (now - t.timestamp).total_seconds() <= 30]
     move30 = (price - half[0].price) if len(half) >= 2 else 0.0
+    # Signed 1-minute move, for the 60-second "slowed" check.
     steps = [b.price - a.price for a, b in itertools.pairwise(last) if b.price != a.price]
     direction = 1 if move60 > 0 else -1 if move60 < 0 else 0
     same = sum(1 for s in steps if (s > 0) == (direction > 0)) / len(steps) if steps else 0.0
@@ -86,6 +88,7 @@ def momentum(
         "dir": direction,
         "moves": abs(move60) / one_min if one_min else 0.0,
         "move30": move30 / one_min if one_min else 0.0,  # signed, in 1-min moves
+        "move60": move60 / one_min if one_min else 0.0,  # signed
         "same_way": same,
         "volume_x": vol60 / avg_per_min if avg_per_min else 0.0,
     }
@@ -126,14 +129,20 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
         mo = plan.momo or {}
         held = plan.path[0][0] - left if plan.path else 0
         up = side_is_up(plan.kind, plan.side.value)
-        if held >= 30 and up is not None and mo:
-            ours = mo["move30"] if up else -mo["move30"]
+        window = 60 if ws.momo_slow_seconds >= 60 else 30
+        if held >= window and up is not None and mo:
+            recent = mo["move60"] if window == 60 else mo["move30"]
+            ours = recent if up else -recent
             if ours <= ws.momo_slow_moves:
                 return _exit(plan, bid, n, left, f"momentum slowed: {bid}c")
         plan.note = f"momentum: riding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
         return None
 
     if plan.count > 0 or plan.done or plan.trades >= ws.setup_max_trades:
+        return None
+    series = plan.ticker.split("-")[0].upper().removeprefix("KX").removesuffix("15M")
+    if ws.setup_markets and series not in ws.setup_markets:
+        plan.note = "not a crypto market: skipped"
         return None
     if left <= ws.setup_no_entry_seconds:
         plan.note = "too close to the end for a new trade"
@@ -170,16 +179,18 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
         window = [mid for s, mid in plan.kal_hist if s - left <= ws.scalp_window_seconds]
         swings = zigzag_legs(window, ws.scalp_swing)
         if swings >= ws.scalp_min_swings:
-            for side in (Side.YES, Side.NO):
+            # The cheaper side, if it's at least 15c (no lottery tickets).
+            sides = sorted((Side.YES, Side.NO), key=lambda sd: quotes(m, sd)[0] or 999)
+            for side in sides[:1]:
                 ask, ask_size, _, _ = quotes(m, side)
-                if ask and ask <= ws.scalp_max_price:
+                if ask and ws.scalp_min_price <= ask <= ws.scalp_max_price:
                     n = _size(ws.scalp_stake_cents, ask, ask_size)
                     if n > 0:
                         return Move(True, side, ask, n,
                                     f"scalp: choppy ({swings} swings of {ws.scalp_swing}c+), "
                                     f"{side.value.upper()} dipped to {ask}c",
                                     leg="scalp")  # fmt: skip
-            plan.note = f"choppy ({swings} swings): waiting for a side at {ws.scalp_max_price}c"
+            plan.note = f"choppy ({swings} swings): cheaper side under {ws.scalp_min_price}c"
             return None
     if not plan.note:
         plan.note = "watching for chop or momentum"
