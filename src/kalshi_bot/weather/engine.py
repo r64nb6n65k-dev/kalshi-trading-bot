@@ -1049,6 +1049,8 @@ class WeatherEngine:
         # Check every open bet: hourly markets settle within the hour, daily ones
         # the next morning. Kalshi says "not yet" for the rest.
         due = [t for t in self.ledger.positions if day_of(t) <= today or day_of(t) == "unknown"]
+        if self.ws.fifteen:
+            due = [t for t in due if not is_fifteen(t)]  # _settle_fifteen does these
         settled = 0
         waiting: list[str] = []
         errors: list[str] = []
@@ -1427,6 +1429,7 @@ class WeatherEngine:
             self._save_watch()
             if plan.count <= 0:
                 plan.count, plan.done = 0, True
+                self._log_path(plan, None)
 
     async def _settle_fifteen(self, now: datetime) -> None:
         """Paper: settle 15-minute bets as soon as Kalshi posts the result
@@ -1448,6 +1451,21 @@ class WeatherEngine:
                 pnl = self.ledger.settle(ticker, m.result)
                 logger.warning("PAPER SETTLED %s -> %s | pnl %+dc", ticker, m.result, pnl)
                 self.datalog.write("settle", ticker=ticker, result=m.result, pnl=pnl)
+                if plan is not None:
+                    self._log_path(plan, m.result)
+
+    def _log_path(self, plan: Plan, result: str | None) -> None:
+        """Our side's price from entry to exit, for choosing a stop loss later."""
+        if not plan.path or plan.side is None:
+            return
+        low_left, low = min(plan.path, key=lambda p: (p[1], -p[0]))
+        self.datalog.write(
+            "path", ticker=plan.ticker, method="25c" if plan.leg == "dip" else "95c",
+            side=plan.side.value, paid=plan.entry, contracts=plan.bought, result=result,
+            won=None if result is None else plan.side.value == result,
+            lowest=low, lowest_secs_left=low_left, highest=max(b for _, b in plan.path),
+            path=plan.path,
+        )  # fmt: skip
 
     def _save_watch(self) -> None:
         try:

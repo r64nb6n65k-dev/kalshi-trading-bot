@@ -393,6 +393,10 @@ r();setInterval(r,15000);
 </script></body></html>"""  # noqa: RUF001
 
 
+PATH_COLS = [
+    "t", "ticker", "method", "side", "paid", "contracts", "result", "won", "lowest",
+    "lowest_secs_left", "highest", "path",
+]  # fmt: skip
 STOPCHECK_COLS = [
     "t", "ticker", "exit", "side", "contracts", "paid", "sold_at", "result",
     "would_have_won", "actual_cents", "if_held_cents", "selling_helped_cents",
@@ -412,6 +416,11 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
                 return self._send(to_csv(rows, ORDER_COLS), "text/csv", "weather_trades.csv")
+            if path == "/download/paths.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"path"}, max_files=10_000)
+                for r in rows:
+                    r["path"] = " ".join(f"{s}s:{b}" for s, b in r.get("path") or [])
+                return self._send(to_csv(rows, PATH_COLS), "text/csv", "price_paths.csv")
             if path == "/download/stopcheck.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"stopcheck"}, max_files=10_000)
                 return self._send(to_csv(rows, STOPCHECK_COLS), "text/csv", "stopcheck.csv")
