@@ -111,9 +111,10 @@ class WeatherSettings(BaseModel):
     )
 
     # --- Beyond weather (same "already decided" idea) ----------------------------
-    sports: bool = Field(default=True, description="Game-winner markets decided by live scores.")
+    weather: bool = Field(default=False, description="Weather markets (off: 15-minute plan only).")
+    sports: bool = Field(default=False, description="Game-winner markets decided by live scores.")
     prices: bool = Field(
-        default=True, description="Crypto/commodity/index markets decided by price near close."
+        default=False, description="Crypto/commodity/index markets decided by price near close."
     )
     fast_poll_interval: float = Field(
         default=15.0, gt=0, description="Seconds between sports/price checks."

@@ -266,7 +266,8 @@ def register_weather_commands(app: typer.Typer, console: Console) -> None:
         async def _run() -> None:
             async with KalshiClient.from_settings(settings) as client:
                 feed = None
-                if settings.weather.strategy == "live" and settings.weather.prices:
+                ws = settings.weather
+                if ws.strategy == "live" and (ws.prices or ws.fifteen):
                     feed = DecidedPriceFeed(settings)
                 engine = WeatherEngine(
                     client,

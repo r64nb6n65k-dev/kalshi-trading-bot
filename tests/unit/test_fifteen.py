@@ -191,3 +191,20 @@ def test_engine_off_switch(tmp_path: Path) -> None:
     eng = _eng15(tmp_path)
     eng.ws = eng.ws.model_copy(update={"fifteen": False})
     assert eng.ws.fifteen is False
+
+
+def test_defaults_run_only_the_fifteen_minute_plan() -> None:
+    ws = WeatherSettings()
+    assert ws.fifteen and ws.strategy == "live"
+    assert not ws.weather and not ws.sports and not ws.prices
+
+
+def test_weather_off_cycle_touches_no_weather_markets(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False, "sports": False, "prices": False})
+
+    async def boom(**params: Any) -> list[Market]:
+        raise AssertionError("weather cycle should not search markets")
+
+    eng.client.get_all_markets = boom  # type: ignore[method-assign]
+    assert asyncio.run(eng.cycle()) == []

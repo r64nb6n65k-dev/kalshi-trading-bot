@@ -861,7 +861,9 @@ class WeatherEngine:
 
     async def cycle(self) -> list[EventSnapshot]:
         now = self.now_fn()
-        if self.ws.strategy == "live":
+        if self.ws.strategy == "live" and not self.ws.weather:
+            snapshots, self._extra = [], []  # weather switched off: settle bets only
+        elif self.ws.strategy == "live":
             snapshots = await self._cycle_live(now)
         elif self.ws.strategy == "simple":
             snapshots = await self._cycle_simple(now)

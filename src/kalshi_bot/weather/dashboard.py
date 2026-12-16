@@ -198,6 +198,7 @@ def build_data(engine: WeatherEngine) -> dict[str, Any]:
         "price_status": engine.price_status,
         "sports_status": engine.sports_status,
         "fifteen_status": engine.fifteen_status,
+        "weather_on": engine.ws.weather,
         "warnings": sorted(set(engine.warnings))[:8],
         "scoreboard": scoreboard(
             recent_rows(engine.datalog.dir, {"order"}, max_files=10_000),
@@ -320,7 +321,8 @@ const fline=fs.checked_at?`<div class=s>15-min plan: ${fs.markets} markets · ${
 const extra=fline+pline+sline;
 const strat={live:'bet only decided outcomes',simple:'bet the NWS forecast',
 model:'model'}[d.strategy]||d.strategy;
-$('health').innerHTML=extra+`<div class=sub>Strategy: ${strat} · Memory: ${
+const stratName=d.weather_on===false?'15-minute plan only':strat;
+$('health').innerHTML=extra+`<div class=sub>Strategy: ${stratName} · Memory: ${
 st.persistent?'✅ saved on Railway volume':
 '⚠️ NOT on a volume, so it resets on every update'}</div><div class=sub>Settlement check: ${
 se.checked_at?ago(se.checked_at)+' · '+(se.past_day-se.settled_now)+' bets waiting for results'+
