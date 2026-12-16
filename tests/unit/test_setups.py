@@ -24,7 +24,8 @@ def plan() -> Plan:
 
 def test_defaults_are_the_owner_numbers() -> None:
     assert WS.scalp and WS.momo and not WS.fifteen_late and not WS.fifteen_dip
-    assert (WS.scalp_max_price, WS.scalp_take_profit, WS.scalp_bail) == (30, 8, 15)
+    assert (WS.scalp_min_price, WS.scalp_take_profit, WS.scalp_bail) == (15, 8, 15)
+    assert WS.momo_slow_seconds == 60 and "BTC" in WS.setup_markets
     assert WS.momo_min_separation == 0.75
     assert (WS.momo_min_price, WS.momo_max_price, WS.momo_bail, WS.momo_take_profit) == (
         80, 92, 25, 98,
@@ -79,7 +80,8 @@ def test_scalp_entry_and_exits() -> None:
 def test_momentum_entry_and_exits() -> None:
     p = plan()
     p.sep_now = (1.8, 0.2, "yes")
-    p.momo = {"dir": 1, "moves": 2.0, "move30": 0.8, "same_way": 0.8, "volume_x": 1.6}
+    p.momo = {"dir": 1, "moves": 2.0, "move30": 0.8, "move60": 2.0, "same_way": 0.8,
+              "volume_x": 1.6}  # fmt: skip
     buy = decide_setups(p, mkt(86, 88), at(9), WS)
     assert buy is not None and buy.leg == "momo" and buy.side is Side.YES and buy.price == 88
     # Each condition matters.
@@ -100,7 +102,9 @@ def test_momentum_entry_and_exits() -> None:
     assert take is not None and take.price == 98
     bail = decide_setups(h, mkt(62, 64), at(9.3), WS)
     assert bail is not None and bail.price == 62
-    h.momo = {**p.momo, "move30": -0.2}  # turned against us, held 30s+
+    h.momo = {**p.momo, "move30": -0.2}  # a 30s wiggle is not enough any more...
+    assert decide_setups(h, mkt(91, 92), at(10), WS) is None
+    h.momo = {**p.momo, "move60": -0.1}  # ...the last 60s going flat/against is
     slow = decide_setups(h, mkt(91, 92), at(10), WS)
     assert slow is not None and "slowed" in slow.reason
 
@@ -122,14 +126,49 @@ def test_engine_scalps_twice_in_one_market(tmp_path: Path) -> None:
     p = eng.fifteen_plans[TICKER]
     assert p.leg == "scalp" and p.count > 0 and eng.ledger.positions[TICKER].count < 0
     before = p.trades
-    run(3.8, 60, 62)  # NO bid 38: +8, sold
+    paid = p.entry
+    run(3.8, 90 - paid, 92 - paid)  # NO bid = paid + 8: take profit
     assert TICKER not in eng.ledger.positions and p.leg is None and p.trades == before
     for i, mid in enumerate(seq):
         run(4 + i * 0.1, mid - 1, mid + 1)
-    run(4.7, 70, 72)
-    run(4.8, 60, 62)
+    for k in range(6):  # keep the chop going and take profits until the cap
+        if p.count:
+            run(4.7 + k * 0.1, 90 - p.entry, 92 - p.entry)
+        else:
+            run(4.7 + k * 0.1, 70, 72)
     assert p.trades == WS.setup_max_trades and p.done  # capped at 3 trades per market
     from kalshi_bot.weather.dashboard import recent_rows
 
     paths = recent_rows(eng.datalog.dir, {"path"})
     assert paths and all(r["method"] == "scalp" for r in paths)
+
+
+def test_scalp_min_15c_and_cheaper_side() -> None:
+    chop = [(600 - 5 * i, mid) for i, mid in enumerate([50, 70, 50, 72, 48, 70, 45])]
+    p = plan()
+    p.kal_hist = list(chop)
+    assert decide_setups(p, mkt(87, 88), at(5.5), WS) is None  # NO at 13c: lottery ticket
+    assert "under 15c" in p.note
+    p = plan()
+    p.kal_hist = list(chop)
+    buy = decide_setups(p, mkt(72, 74), at(5.5), WS)  # NO 28c is the cheaper side
+    assert buy is not None and buy.side is Side.NO and buy.price == 28
+    p = plan()
+    p.kal_hist = list(chop)
+    assert decide_setups(p, mkt(58, 60), at(5.5), WS) is None  # 42c: above the 30c cap
+
+
+def test_crypto_only() -> None:
+    from kalshi_bot.weather.fifteen import Plan as P
+
+    chop = [(600 - 5 * i, mid) for i, mid in enumerate([50, 70, 50, 72, 48, 70, 45])]
+    for ticker in ("KXEURUSD15M-26DEC161015-30", "KXGOLD15M-26DEC161015-15",
+                   "KXCRYPTOLEAD15M-26DEC161015-SOL"):  # fmt: skip
+        p = P(ticker, OPEN, CLOSE, None)
+        p.kal_hist = list(chop)
+        assert decide_setups(p, mkt(70, 72), at(5.5), WS) is None
+        assert "not a crypto market" in p.note
+    every = WS.model_copy(update={"setup_markets": []})
+    p = P("KXGOLD15M-26DEC161015-15", OPEN, CLOSE, None)
+    p.kal_hist = list(chop)
+    assert decide_setups(p, mkt(70, 72), at(5.5), every) is not None
