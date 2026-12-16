@@ -138,6 +138,11 @@ class WeatherSettings(BaseModel):
     fifteen_late_stake_cents: int = Field(default=100_000, gt=0)
     fifteen_stop_loss: int = Field(default=85, ge=1, le=99)
     fifteen_stop_seconds: float = Field(default=10.0, ge=0)
+    fifteen_book_limit: bool = Field(
+        default=False,
+        description="Only trade as many contracts as the order book shows. Off: always the "
+        "full stake (paper pretends there is always enough for sale).",
+    )
     price_stop_seconds: float = Field(
         default=10.0, ge=0, description="Stop betting a price market this close to its close."
     )

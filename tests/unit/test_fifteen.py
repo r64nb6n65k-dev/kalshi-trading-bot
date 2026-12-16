@@ -108,8 +108,17 @@ def test_late_stop_loss() -> None:
 def test_sell_size_limited_by_buyers() -> None:
     p = plan()
     p.leg, p.side, p.entry, p.bought, p.count = "late", Side.YES, 95, 1052, 1052
-    stop = decide(p, mkt(80, 88, size=300), at(12), WS)
+    limited = WS.model_copy(update={"fifteen_book_limit": True})
+    stop = decide(p, mkt(80, 88, size=300), at(12), limited)
     assert stop is not None and stop.count == 300
+    # Default: no limit, the whole position goes.
+    stop = decide(p, mkt(80, 88, size=300), at(12), WS)
+    assert stop is not None and stop.count == 1052
+
+
+def test_full_stake_even_when_book_is_thin() -> None:
+    buy = decide(plan(), mkt(94, 95, size=4), at(11), WS)
+    assert buy is not None and buy.count == 1052  # $1,000 / 95c, not 4
 
 
 # --- engine: a whole market's life in paper mode ------------------------------
