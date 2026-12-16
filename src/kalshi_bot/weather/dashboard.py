@@ -197,6 +197,7 @@ def build_data(engine: WeatherEngine) -> dict[str, Any]:
         "settlement": engine.settle_status,
         "price_status": engine.price_status,
         "sports_status": engine.sports_status,
+        "fifteen_status": engine.fifteen_status,
         "warnings": sorted(set(engine.warnings))[:8],
         "scoreboard": scoreboard(
             recent_rows(engine.datalog.dir, {"order"}, max_files=10_000),
@@ -310,7 +311,13 @@ const sline=ss.checked_at?`<div class=s>Sports: ${ss.series} leagues · ${ss.liv
 `live/final games · ${ss.matched} matched · ${ss.decided} decided · ${ss.bets} bets`+
 (reasons(ss.skipped)?` · skipped: ${reasons(ss.skipped)}`:'')+
 (ss.error?` · ⚠️ ${ss.error}`:'')+'</div>':'';
-const extra=pline+sline;
+const fs=d.fifteen_status||{};
+const fline=fs.checked_at?`<div class=s>15-min plan: ${fs.markets} markets · ${fs.open||0} open`+
+(fs.error?` · ⚠️ ${fs.error}`:'')+'</div>'+(fs.plans||[]).filter(p=>p.leg||p.note).slice(0,12)
+.map(p=>`<div class=s>&nbsp;· ${p.ticker.split('-')[0].replace('KX','')} ${p.min_left}m left`+
+` · ${p.trend}${p.leg?` · ${p.leg==='dip'?'25c':'95c'} ${(p.side||'').toUpperCase()} x${p.count}`+
+` @${p.entry}c`:''} · ${p.note}</div>`).join(''):'';
+const extra=fline+pline+sline;
 const strat={live:'bet only decided outcomes',simple:'bet the NWS forecast',
 model:'model'}[d.strategy]||d.strategy;
 $('health').innerHTML=extra+`<div class=sub>Strategy: ${strat} · Memory: ${

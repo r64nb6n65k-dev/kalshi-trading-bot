@@ -210,6 +210,7 @@ class FakeFeed:
 
 def test_fast_cycle_bets_sports_and_crypto(tmp_path: Path) -> None:
     eng = _engine(tmp_path, "paper", [], strategy="live")
+    eng.ws = eng.ws.model_copy(update={"fifteen": False})  # old rule for 15M
     eng.client = FakeKalshiAll()  # type: ignore[assignment]
     eng.espn = FakeEspn()
     eng.price_feed = FakeFeed()
@@ -247,6 +248,7 @@ def test_unlabelled_contract_type_is_inferred_from_strikes() -> None:
 
 def test_price_status_explains_skips(tmp_path: Path) -> None:
     eng = _engine(tmp_path, "paper", [], strategy="live")
+    eng.ws = eng.ws.model_copy(update={"fifteen": False})  # old rule for 15M
     k = FakeKalshiAll()
     close = k.closing[0].close_time
     # Decided, but Kalshi already asks 98c: too expensive.

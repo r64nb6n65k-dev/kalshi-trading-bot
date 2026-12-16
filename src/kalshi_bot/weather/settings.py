@@ -121,6 +121,22 @@ class WeatherSettings(BaseModel):
     price_window_seconds: float = Field(
         default=900.0, gt=0, description="Only judge price markets this close to their close."
     )
+    # --- the 15-minute plan (fifteen.py) ---------------------------------
+    fifteen: bool = Field(default=True, description="Run the 15-minute plan on every 15M market.")
+    fifteen_poll_seconds: float = Field(default=3.0, gt=0)
+    fifteen_trend_minutes: float = Field(default=15.0, gt=0)
+    fifteen_trend_strength: float = Field(default=0.6, gt=0, le=1)
+    fifteen_dip_seconds: float = Field(default=120.0, ge=0)
+    fifteen_dip_price: int = Field(default=25, ge=1, le=99)
+    fifteen_dip_stake_cents: int = Field(default=10_000, gt=0)
+    fifteen_take_profit: int = Field(default=45, ge=1, le=99)
+    fifteen_any_profit_minutes: float = Field(default=10.0, ge=0)
+    fifteen_late_seconds: float = Field(default=300.0, ge=0)
+    fifteen_late_min_price: int = Field(default=95, ge=1, le=99)
+    fifteen_late_price: int = Field(default=95, ge=1, le=99)
+    fifteen_late_stake_cents: int = Field(default=100_000, gt=0)
+    fifteen_stop_loss: int = Field(default=85, ge=1, le=99)
+    fifteen_stop_seconds: float = Field(default=10.0, ge=0)
     price_stop_seconds: float = Field(
         default=10.0, ge=0, description="Stop betting a price market this close to its close."
     )
