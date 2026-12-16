@@ -268,3 +268,25 @@ def test_stop_loss_checked_against_final_result(tmp_path: Path) -> None:
     assert d["closed"][0]["if_held"]["won"] is True
     # Survives a restart: the watch list is saved to disk.
     assert (eng.data_dir / "fifteen_watch.json").exists()
+
+
+def test_fifteen_bets_settle_right_after_close(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    _run(eng, at(1.0), 48, 52)
+    _run(eng, at(11.0), 94, 95)  # buy 1052 UP at 95c
+    assert TICKER in eng.ledger.positions
+
+    async def settled(ticker: str) -> Market:
+        m = mkt(99, 100)
+        m.result = "yes"
+        return m
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng._last_fifteen_settle = float("-inf")
+    asyncio.run(eng._settle_fifteen(CLOSE - timedelta(minutes=1)))  # still running
+    assert TICKER in eng.ledger.positions
+    eng._last_fifteen_settle = float("-inf")
+    asyncio.run(eng._settle_fifteen(CLOSE + timedelta(seconds=30)))
+    assert TICKER not in eng.ledger.positions
+    assert eng.ledger.realized_cents > 0  # won: 5c x 1052 minus the fee

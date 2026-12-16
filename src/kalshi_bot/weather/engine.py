@@ -38,6 +38,7 @@ from kalshi_bot.weather.calibration import CalibrationStore
 from kalshi_bot.weather.datalog import DataLog
 from kalshi_bot.weather.fees import fee_cents, fee_per_contract
 from kalshi_bot.weather.fifteen import Move, Plan, decide, is_fifteen, trend_from_ticks
+from kalshi_bot.weather.fifteen_dash import window_end
 from kalshi_bot.weather.forecasts import ForecastBundle, OpenMeteoClient
 from kalshi_bot.weather.ledger import PaperLedger, budget_from_live, day_of
 from kalshi_bot.weather.live import (
@@ -213,6 +214,7 @@ class WeatherEngine:
         self._watch_path = self.data_dir / "fifteen_watch.json"
         self.fifteen_watch: dict[str, dict[str, Any]] = _load_json(self._watch_path)
         self._last_watch_check = float("-inf")
+        self._last_fifteen_settle = float("-inf")
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -1367,6 +1369,7 @@ class WeatherEngine:
                 continue
             await self._fifteen_order(plan, m, move, positions)
         await self._check_watch(now)
+        await self._settle_fifteen(now)
         cutoff = now - timedelta(hours=1)
         for t in [t for t, p in self.fifteen_plans.items() if p.close_time < cutoff]:
             del self.fifteen_plans[t]
@@ -1424,6 +1427,27 @@ class WeatherEngine:
             self._save_watch()
             if plan.count <= 0:
                 plan.count, plan.done = 0, True
+
+    async def _settle_fifteen(self, now: datetime) -> None:
+        """Paper: settle 15-minute bets as soon as Kalshi posts the result
+        (the general settlement check only runs every 15 minutes)."""
+        if self.mode != "paper" or time.monotonic() - self._last_fifteen_settle < 20:
+            return
+        self._last_fifteen_settle = time.monotonic()
+        for ticker in [t for t in self.ledger.positions if is_fifteen(t)]:
+            plan = self.fifteen_plans.get(ticker)
+            close = plan.close_time if plan else window_end(ticker)
+            if close is not None and close > now - timedelta(seconds=5):
+                continue  # still running
+            try:
+                m = await self.client.get_market(ticker)
+            except Exception as exc:
+                logger.debug("15-min settlement lookup %s failed: %s", ticker, exc)
+                continue
+            if m.result in ("yes", "no"):
+                pnl = self.ledger.settle(ticker, m.result)
+                logger.warning("PAPER SETTLED %s -> %s | pnl %+dc", ticker, m.result, pnl)
+                self.datalog.write("settle", ticker=ticker, result=m.result, pnl=pnl)
 
     def _save_watch(self) -> None:
         try:
