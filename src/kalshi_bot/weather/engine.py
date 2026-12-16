@@ -1383,6 +1383,8 @@ class WeatherEngine:
                 plan.trend = trend_from_ticks(
                     ticks, now, self.ws.fifteen_trend_minutes, self.ws.fifteen_trend_strength
                 )
+            plan.kind = contract_kind(m)
+            plan.trend_1h = self.price_history.change(asset, now, 60) if asset else None
             move = decide(plan, m, now, self.ws)
             if move is None or self.mode == "log":
                 continue
