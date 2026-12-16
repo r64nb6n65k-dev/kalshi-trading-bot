@@ -206,12 +206,42 @@ def stop_lab(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def comeback_summary(rows: list[dict[str, Any]], engine: WeatherEngine) -> dict[str, Any]:
+    """The comeback test: trailing side bought cheap, held to the end."""
+    done = [r for r in rows if r.get("type") == "comeback"]
+    done.sort(key=lambda r: str(r.get("t", "")), reverse=True)
+    waiting = sum(
+        1 for p in engine.fifteen_plans.values() if p.comeback is not None and not p.recorded
+    )
+    ws = engine.ws
+    return {
+        "on": ws.comeback,
+        "rule": f"${ws.comeback_stake_cents / 100:,.0f} on the side behind, "
+        f"{ws.comeback_min_moves:g}-{ws.comeback_max_moves:g} moves behind, "
+        f"{ws.comeback_max_price}¢ or less, last 5 min",
+        "trades": len(done),
+        "wins": sum(1 for r in done if r.get("won")),
+        "pnl_cents": sum(int(r.get("pnl") or 0) for r in done),
+        "staked_cents": sum(int(r.get("price") or 0) * int(r.get("contracts") or 0) for r in done),
+        "waiting": waiting,
+        "recent": [
+            {
+                "name": market_name(str(r["ticker"])), "ends": _clock(window_end(str(r["ticker"]))),
+                "side": side_label(str(r["ticker"]), str(r.get("side"))), "price": r.get("price"),
+                "contracts": r.get("contracts"), "moves": r.get("moves"),
+                "secs_left": r.get("secs_left"), "won": r.get("won"), "pnl": r.get("pnl"),
+            }
+            for r in done[:30]
+        ],
+    }  # fmt: skip
+
+
 def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     from kalshi_bot.weather.dashboard import recent_rows
 
     now = datetime.now(UTC)
     rows = recent_rows(
-        engine.datalog.dir, {"order", "settle", "stopcheck", "path"}, max_files=10_000
+        engine.datalog.dir, {"order", "settle", "stopcheck", "path", "comeback"}, max_files=10_000
     )
     held = {t: p for t, p in engine.ledger.positions.items() if is_fifteen(t)}
     trades = build_trades(rows, set(held), engine.ws.fee_rate)
@@ -264,6 +294,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "sell_checks": sell_checks(rows),
         "stop_lab": stop_lab(rows),
         "separation": grid(engine.market_log.read()),
+        "comeback": comeback_summary(rows, engine),
         "stop_on": engine.ws.fifteen_use_stop_loss,
         "waiting_checks": len(engine.fifteen_watch),
         "open": open_bets,
@@ -329,6 +360,10 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div class=g id=today></div>
 <h2>By method (all time)</h2>
 <div class=g id=methods></div>
+<h2>Comeback test (paper, kept separate)</h2>
+<div class=sub id=cbnote></div>
+<div class=g id=cbcards></div>
+<div id=cblist style="margin-top:8px"></div>
 <h2>Separation: how often the side ahead wins</h2>
 <div class=sub id=sepnote></div>
 <div class=c style="overflow-x:auto"><table id=sep></table></div>
@@ -350,6 +385,7 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <a href="/download/stopcheck.csv">stopcheck.csv</a> ·
 <a href="/download/paths.csv">price paths.csv</a> ·
 <a href="/download/separation.csv">separation.csv</a> ·
+<a href="/download/comeback.csv">comeback.csv</a> ·
 <a href="/classic">old dashboard</a></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -390,6 +426,18 @@ function render(d){
       `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
     card('95¢ method',signed(ms['95¢'].pnl_cents),
       `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  const C=d.comeback||{recent:[]};
+  $('cbnote').innerHTML=`Buys the side that is <b>behind</b>: ${esc(C.rule||'')}. Held to the end. `+
+    `Not counted in the totals above.`+(C.on?'':' <b>(switched off)</b>');
+  $('cbcards').innerHTML=card('Comeback profit',signed(C.trades?C.pnl_cents:0),
+      `${C.wins||0} won · ${(C.trades||0)-(C.wins||0)} lost`+(C.waiting?` · ${C.waiting} waiting`:''),cls(C.pnl_cents))+
+    card('Win rate',C.trades?Math.round(100*C.wins/C.trades)+'%':'—',`of ${C.trades||0} test trades`)+
+    card('Return on money staked',C.staked_cents?Math.round(100*C.pnl_cents/C.staked_cents)+'%':'—',
+      `staked ${money(C.staked_cents||0)}`,cls(C.pnl_cents));
+  $('cblist').innerHTML=(C.recent||[]).map(t=>
+    `<div class="row ${t.won?'won':'lost'}"><div class=l><div class=t>${esc(t.name)}${pill(t.side)}</div>`+
+    `<div class=d>${t.contracts} @ ${t.price}¢ · ${t.moves} moves behind · ${mins(t.secs_left)} · ends ${esc(t.ends)}</div></div>`+
+    `<div class="r t ${cls(t.pnl)}">${signed(t.pnl)}</div></div>`).join('');
   const G=d.separation||{rows:[]};
   $('sepnote').innerHTML=G.markets?`From ${G.markets} finished 15-minute markets. Rows: how far the real price `+
     `was from the line, in normal moves (3+ moves = very hard to cross in the time left). Columns: minutes left. `+

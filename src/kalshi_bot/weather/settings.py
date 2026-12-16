@@ -138,6 +138,14 @@ class WeatherSettings(BaseModel):
     fifteen_late_stake_cents: int = Field(default=100_000, gt=0)
     fifteen_stop_loss: int = Field(default=85, ge=1, le=99)
     fifteen_record_seconds: float = Field(default=300.0, ge=0)
+    # Comeback test: in the last 5 minutes, buy the side that is BEHIND when it
+    # is 0.5-2 moves behind and costs 20c or less. Recorded separately (not in
+    # the ledger) so it never changes the 25c / 95c trades.
+    comeback: bool = Field(default=True)
+    comeback_min_moves: float = Field(default=0.5, ge=0)
+    comeback_max_moves: float = Field(default=2.0, ge=0)
+    comeback_max_price: int = Field(default=20, ge=1, le=99)
+    comeback_stake_cents: int = Field(default=2_500, gt=0)
     fifteen_use_stop_loss: bool = Field(
         default=False, description="Off: 95c trades ride to the end (price path is recorded)."
     )

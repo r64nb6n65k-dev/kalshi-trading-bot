@@ -38,7 +38,14 @@ from kalshi_bot.weather.brackets import WeatherEvent, group_events, parse_event_
 from kalshi_bot.weather.calibration import CalibrationStore
 from kalshi_bot.weather.datalog import DataLog
 from kalshi_bot.weather.fees import fee_cents, fee_per_contract
-from kalshi_bot.weather.fifteen import Move, Plan, decide, is_fifteen, trend_from_ticks
+from kalshi_bot.weather.fifteen import (
+    Move,
+    Plan,
+    decide,
+    is_fifteen,
+    quotes,
+    trend_from_ticks,
+)
 from kalshi_bot.weather.fifteen_dash import window_end
 from kalshi_bot.weather.forecasts import ForecastBundle, OpenMeteoClient
 from kalshi_bot.weather.ledger import PaperLedger, budget_from_live, day_of
@@ -1409,11 +1416,37 @@ class WeatherEngine:
         if left > self.ws.fifteen_record_seconds:
             return
         z, pct, ahead = plan.sep_now or (None, None, None)
+        self._comeback_check(plan, m, z, ahead, left)
         plan.samples.append([
             round(left), m.yes_bid, m.yes_ask,
             None if price is None else round(price, 6),
             None if z is None else round(z, 2), None if pct is None else round(pct, 4), ahead,
         ])  # fmt: skip
+
+    def _comeback_check(
+        self, plan: Plan, m: Market, z: float | None, ahead: str | None, left: float
+    ) -> None:
+        """Comeback test: buy the trailing side when it's 0.5-2 moves behind and
+        cheap. One per market, held to the end, kept out of the ledger."""
+        ws = self.ws
+        if not ws.comeback or plan.comeback is not None or z is None or ahead is None:
+            return
+        if (
+            left <= ws.fifteen_stop_seconds
+            or not ws.comeback_min_moves <= z <= ws.comeback_max_moves
+        ):
+            return
+        side = Side.NO if ahead == "yes" else Side.YES
+        ask, _, _, _ = quotes(m, side)
+        if not ask or ask > ws.comeback_max_price:
+            return
+        n = ws.comeback_stake_cents // ask
+        plan.comeback = {
+            "side": side.value, "price": ask, "contracts": n, "secs_left": round(left),
+            "moves": round(z, 2), "fee": fee_cents(ask, n, ws.fee_rate),
+        }  # fmt: skip
+        logger.info("COMEBACK TEST %s: %s x%d @ %dc, %.2f moves behind, %ds left",
+                    plan.ticker, side.value, n, ask, z, left)  # fmt: skip
 
     async def _record_markets(self, now: datetime) -> None:
         """Once Kalshi posts a result, save the market's last-5-minute record."""
@@ -1438,6 +1471,12 @@ class WeatherEngine:
                 "result": m.result, "traded": plan.leg, "samples": plan.samples,
             })  # fmt: skip
             plan.recorded = True
+            cb = plan.comeback
+            if cb is not None:
+                won = cb["side"] == m.result
+                pnl = ((100 - cb["price"]) if won else -cb["price"]) * cb["contracts"] - cb["fee"]
+                self.datalog.write("comeback", ticker=plan.ticker, result=m.result,
+                                   won=won, pnl=pnl, **cb)  # fmt: skip
 
     async def _fifteen_order(
         self, plan: Plan, m: Market, move: Move, positions: dict[str, int]
