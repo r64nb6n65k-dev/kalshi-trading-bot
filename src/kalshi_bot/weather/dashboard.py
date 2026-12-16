@@ -426,6 +426,10 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
                 return self._send(to_csv(rows, ORDER_COLS), "text/csv", "weather_trades.csv")
+            if path == "/download/recording.jsonl":
+                files = sorted(self.engine.market_log.dir.glob("*.jsonl"))[-2:]
+                body = b"".join(f.read_bytes() for f in files)
+                return self._send(body, "application/x-ndjson", "recording.jsonl")
             if path == "/download/comeback.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"comeback"}, max_files=10_000)
                 return self._send(to_csv(rows, COMEBACK_COLS), "text/csv", "comeback.csv")

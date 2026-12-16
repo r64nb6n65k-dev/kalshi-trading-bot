@@ -94,7 +94,12 @@ def build_trades(
             t["fees"] += fee_cents(price, n, fee_rate)
             reason = str(r.get("reason", ""))
             if r.get("action") == "buy":
-                t["method"] = "25¢" if reason.startswith("25c") else "95¢"
+                t["method"] = (
+                    "Scalp" if reason.startswith("scalp")
+                    else "Momentum" if reason.startswith("momentum")
+                    else "25¢" if reason.startswith("25c")
+                    else "95¢"
+                )  # fmt: skip
                 t["raw_side"] = str(r.get("side", ""))
                 t["side"] = side_label(ticker, t["raw_side"])
                 t["bought"] += n
@@ -304,7 +309,10 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "error": status.get("error") or engine.last_error,
         "today": _tally(todays),
         "all_time": _tally(trades),
-        "methods": {m: _tally([t for t in trades if t["method"] == m]) for m in ("25¢", "95¢")},
+        "methods": {
+            m: _tally([t for t in trades if t["method"] == m])
+            for m in ("Scalp", "Momentum", "95¢", "25¢")
+        },
         "in_play_cents": sum(b["cost_cents"] for b in open_bets),
         "sell_checks": sell_checks(rows),
         "stop_lab": stop_lab(rows),
@@ -317,6 +325,18 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "closed": [t for t in trades if t["status"] != "open"][:60],
         "markets": markets,
         "settings": {
+            "Scalp": ("" if engine.ws.scalp else "SWITCHED OFF · ")
+            + f"choppy ({engine.ws.scalp_min_swings}+ swings of {engine.ws.scalp_swing}¢ in "
+            f"{engine.ws.scalp_window_seconds / 60:g} min): ${engine.ws.scalp_stake_cents / 100:,.0f}"
+            f" at {engine.ws.scalp_max_price}¢ or less, sell +{engine.ws.scalp_take_profit}¢, "
+            f"bail {engine.ws.scalp_bail}¢ below",
+            "Momentum": ("" if engine.ws.momo else "SWITCHED OFF · ")
+            + f"running hard ({engine.ws.momo_min_moves:g}+ moves in a minute, "
+            f"{engine.ws.momo_min_same_way:.0%} ticks same way, volume "
+            f"{engine.ws.momo_min_volume_x:g}x, {engine.ws.momo_min_separation:g}+ moves clear): "
+            f"${engine.ws.momo_stake_cents / 100:,.0f} at {engine.ws.momo_min_price}-"
+            f"{engine.ws.momo_max_price}¢, sell when it slows or at {engine.ws.momo_take_profit}¢, "
+            f"bail {engine.ws.momo_bail}¢ below",
             "dip": ("SWITCHED OFF · " if not engine.ws.fifteen_dip else "")
             + f"${engine.ws.fifteen_dip_stake_cents / 100:,.0f} at "
             f"{engine.ws.fifteen_dip_price}¢ or less, sell at {engine.ws.fifteen_take_profit}¢",
@@ -333,7 +353,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
                 else ""
             )
             + ("; only with the 1-hour trend" if engine.ws.fifteen_late_with_trend else "")
-            + ("; no currencies or rates" if engine.ws.fifteen_late_skip else ""),
+            + ("; no currencies or rates" if engine.ws.fifteen_late_skip else "")
+            + ("; only markets with a price feed" if engine.ws.fifteen_late_require_feed else ""),
         },
     }
 
@@ -412,6 +433,7 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <a href="/download/stopcheck.csv">stopcheck.csv</a> ·
 <a href="/download/paths.csv">price paths.csv</a> ·
 <a href="/download/separation.csv">separation.csv</a> ·
+<a href="/download/recording.jsonl">full recording</a> ·
 <a href="/download/comeback.csv">comeback.csv</a> ·
 <a href="/classic">old dashboard</a></div>
 <script>
@@ -447,12 +469,10 @@ function render(d){
     card('Profit today',signed(t.pnl_cents),`All time ${signed(a.pnl_cents)}`,cls(t.pnl_cents))+
     card('Won / lost today',`${t.wins} / ${t.losses}`,`All time ${a.wins} / ${a.losses}`)+
     card('Money in open bets',money(d.in_play_cents),`${d.open.length} open`);
-  const ms=d.methods,set=d.settings;
-  $('methods').innerHTML=
-    card('25¢ method',signed(ms['25¢'].pnl_cents),
-      `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
-    card('95¢ method',signed(ms['95¢'].pnl_cents),
-      `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  const ms=d.methods,set=d.settings,mset={'Scalp':set.Scalp,'Momentum':set.Momentum,'95¢':set.late,'25¢':set.dip};
+  $('methods').innerHTML=Object.keys(ms).filter(k=>ms[k].trades||k==='Scalp'||k==='Momentum').map(k=>
+    card(k+(k.endsWith('¢')?' method':''),signed(ms[k].pnl_cents),
+      `${ms[k].wins} won · ${ms[k].losses} lost<br>${esc(mset[k]||'')}`,cls(ms[k].pnl_cents))).join('');
   const TC=d.trend_check||{};
   const ttable=(title,data,n)=>`<div class=c style="overflow-x:auto;margin-bottom:8px"><div class=k>${title} · ${n} finished</div>`+
     (n?'<table><tr><th></th><th>Trades</th><th>Won</th><th>Win %</th><th>Profit</th></tr>'+

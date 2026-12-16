@@ -76,6 +76,10 @@ class Plan:
     trend_tag: dict[str, Any] | None = None  # 1h / 4h trend when we bought
     trend_1h: float | None = None  # % change over the last hour, right now
     kind: str | None = None  # contract kind (greater/less), to tell which side is "up"
+    # Scalp / momentum setups (setups.py):
+    kal_hist: list[tuple[int, float]] = field(default_factory=list)  # (secs left, YES mid)
+    momo: dict[str, Any] | None = None  # momentum of the real price right now
+    trades: int = 0  # trades opened in this market
 
 
 @dataclass(slots=True)
@@ -87,6 +91,7 @@ class Move:
     price: int
     count: int
     reason: str
+    leg: str = ""  # dip | late | scalp | momo
 
 
 def classify_trend(prices: Sequence[float], strength: float = 0.6) -> str:
@@ -135,6 +140,8 @@ def _size(stake_cents: int, price: int, available: int | None) -> int:
 def late_filter(plan: Plan, side: Side, ws: WeatherSettings) -> str | None:
     """Why a 95c buy of ``side`` should be skipped, or None to go ahead."""
     z = plan.sep_now[0] if plan.sep_now else None
+    if ws.fifteen_late_require_feed and z is None:
+        return "no live price for this market (can't measure separation): skip"
     if ws.fifteen_late_min_moves and z is not None and z < ws.fifteen_late_min_moves:
         return f"{side.value.upper()} at 95c but only {z:.1f} moves from the line: skip"
     if ws.fifteen_late_with_trend and plan.trend_1h:
@@ -199,7 +206,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
             n = _size(ws.fifteen_dip_stake_cents, ask, ask_size)
             if n > 0:
                 return Move(True, side, ask, n, f"25c method: trend {plan.trend}, "
-                            f"{side.value.upper()} offered at {ask}c")  # fmt: skip
+                            f"{side.value.upper()} offered at {ask}c", leg="dip")  # fmt: skip
         if not plan.note:
             plan.note = f"watching first 2 min (trend {plan.trend})"
         return None
@@ -209,7 +216,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
         return None
 
     # --- method 2: the 95c finish, last 5 minutes -------------------------
-    if left <= ws.fifteen_late_seconds:
+    if ws.fifteen_late and left <= ws.fifteen_late_seconds:
         series = plan.ticker.split("-")[0].upper().removeprefix("KX").removesuffix("15M")
         if series in ws.fifteen_late_skip:
             plan.note = "95c method skips currencies and rates"
@@ -224,7 +231,8 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
                 n = _size(ws.fifteen_late_stake_cents, ask, ask_size)
                 if n > 0:
                     return Move(True, side, ask, n, f"95c method: {side.value.upper()} "
-                                f"offered at {ask}c with {left / 60:.1f} min left")  # fmt: skip
+                                f"offered at {ask}c with {left / 60:.1f} min left",
+                                leg="late")  # fmt: skip
         plan.note = "last 5 min: waiting for a side at 95c"
     else:
         plan.note = "no 25c dip: waiting for the last 5 min"
