@@ -25,6 +25,7 @@ def plan() -> Plan:
 def test_defaults_are_the_owner_numbers() -> None:
     assert WS.scalp and WS.momo and not WS.fifteen_late and not WS.fifteen_dip
     assert (WS.scalp_max_price, WS.scalp_take_profit, WS.scalp_bail) == (30, 8, 15)
+    assert WS.momo_min_separation == 0.75
     assert (WS.momo_min_price, WS.momo_max_price, WS.momo_bail, WS.momo_take_profit) == (
         80, 92, 25, 98,
     )  # fmt: skip
@@ -87,7 +88,7 @@ def test_momentum_entry_and_exits() -> None:
         q.sep_now, q.momo = p.sep_now, {**p.momo, **change}
         assert decide_setups(q, mkt(86, 88), at(9), WS) is None
     q = plan()
-    q.sep_now, q.momo = (1.2, 0.1, "yes"), p.momo  # not clear of the line
+    q.sep_now, q.momo = (0.6, 0.1, "yes"), p.momo  # not clear of the line (needs 0.75)
     assert decide_setups(q, mkt(86, 88), at(9), WS) is None
     assert decide_setups(p, mkt(93, 95), at(9), WS) is None  # 95c: too expensive
     # Holding: 98 takes it, 25 below bails, slowing down exits.
