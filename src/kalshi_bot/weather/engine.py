@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from kalshi_bot.exchange.client import KalshiClient
@@ -88,6 +90,14 @@ from kalshi_bot.weather.strategy import Budget, Decision, WeatherStrategy
 logger = get_logger(__name__)
 
 MODES = ("log", "paper", "live")
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _parse_ts(value: str | None) -> datetime | None:
@@ -198,6 +208,11 @@ class WeatherEngine:
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
         self.fifteen_status: dict[str, Any] = {}
+        # Sold-early 15-minute trades waiting for their market's result, so we
+        # can say whether holding would have won (did the stop loss help?).
+        self._watch_path = self.data_dir / "fifteen_watch.json"
+        self.fifteen_watch: dict[str, dict[str, Any]] = _load_json(self._watch_path)
+        self._last_watch_check = float("-inf")
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -1351,6 +1366,7 @@ class WeatherEngine:
             if move is None or self.mode == "log":
                 continue
             await self._fifteen_order(plan, m, move, positions)
+        await self._check_watch(now)
         cutoff = now - timedelta(hours=1)
         for t in [t for t, p in self.fifteen_plans.items() if p.close_time < cutoff]:
             del self.fifteen_plans[t]
@@ -1398,8 +1414,61 @@ class WeatherEngine:
             # like one so the results table and CSV count it.
             self.datalog.write("settle", ticker=m.ticker, result="sold",
                                pnl=(price - plan.entry) * filled)  # fmt: skip
+            w = self.fifteen_watch.setdefault(m.ticker, {
+                "ticker": m.ticker, "side": move.side.value, "paid": plan.entry,
+                "close": plan.close_time.isoformat(), "sold": 0, "sold_cents": 0,
+                "exit": move.reason.split(":")[0].split(",")[0].strip(),
+            })  # fmt: skip
+            w["sold"] += filled
+            w["sold_cents"] += filled * price
+            self._save_watch()
             if plan.count <= 0:
                 plan.count, plan.done = 0, True
+
+    def _save_watch(self) -> None:
+        try:
+            self._watch_path.parent.mkdir(parents=True, exist_ok=True)
+            self._watch_path.write_text(json.dumps(self.fifteen_watch), encoding="utf-8")
+        except OSError as exc:
+            logger.warning("could not save sold-trade watch list: %s", exc)
+
+    async def _check_watch(self, now: datetime) -> None:
+        """For trades sold early: once Kalshi has the result, log what holding
+        would have done (a "stopcheck" row)."""
+        if not self.fifteen_watch or time.monotonic() - self._last_watch_check < 20:
+            return
+        self._last_watch_check = time.monotonic()
+        changed = False
+        for ticker, w in list(self.fifteen_watch.items()):
+            close = _parse_ts(w.get("close"))
+            if close is None or close > now - timedelta(seconds=30):
+                continue
+            if close < now - timedelta(days=2):
+                del self.fifteen_watch[ticker]
+                changed = True
+                continue
+            try:
+                m = await self.client.get_market(ticker)
+            except Exception as exc:
+                logger.debug("result check %s failed: %s", ticker, exc)
+                continue
+            result = (m.result or "").lower()
+            if result not in ("yes", "no"):
+                continue
+            sold, paid = int(w["sold"]), int(w["paid"])
+            won = w["side"] == result
+            actual = int(w["sold_cents"]) - paid * sold
+            if_held = (100 - paid if won else -paid) * sold
+            self.datalog.write(
+                "stopcheck", ticker=ticker, exit=w.get("exit", ""), side=w["side"],
+                contracts=sold, paid=paid, sold_at=round(int(w["sold_cents"]) / max(sold, 1)),
+                result=result, would_have_won=won, actual_cents=actual,
+                if_held_cents=if_held, selling_helped_cents=actual - if_held,
+            )  # fmt: skip
+            del self.fifteen_watch[ticker]
+            changed = True
+        if changed:
+            self._save_watch()
 
     async def _fifteen_loop(self) -> None:
         while self._running:

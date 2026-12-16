@@ -82,6 +82,7 @@ def build_trades(
             "ticker": ticker, "name": market_name(ticker), "ends": _clock(window_end(ticker)),
             "method": "", "side": "", "bought": 0, "cost": 0, "sold": 0, "sold_cents": 0,
             "fees": 0, "gross": 0, "exits": [], "settled": None, "t": r.get("t"),
+            "if_held": None,
         })  # fmt: skip
         if r.get("type") == "order":
             n, price = int(r.get("filled") or 0), int(r.get("fill_price") or 0)
@@ -101,6 +102,12 @@ def build_trades(
                 t["sold_cents"] += n * price
                 kind = reason.split(":")[0].split(",")[0]
                 t["exits"].append(f"{n} @ {price}¢ ({kind})")
+        elif r.get("type") == "stopcheck":
+            t["if_held"] = {
+                "won": bool(r.get("would_have_won")),
+                "if_held_cents": int(r.get("if_held_cents") or 0),
+                "helped_cents": int(r.get("selling_helped_cents") or 0),
+            }
         elif r.get("type") == "settle":
             t["gross"] += int(r.get("pnl") or 0)
             if r.get("result") in ("yes", "no"):
@@ -142,11 +149,25 @@ def _tally(trades: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def sell_checks(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Did selling early help? Per exit kind (stop loss / take profit / ...)."""
+    out: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if r.get("type") != "stopcheck" or not is_fifteen(str(r.get("ticker", ""))):
+            continue
+        kind = str(r.get("exit") or "sold")
+        x = out.setdefault(kind, {"checked": 0, "would_have_won": 0, "helped_cents": 0})
+        x["checked"] += 1
+        x["would_have_won"] += 1 if r.get("would_have_won") else 0
+        x["helped_cents"] += int(r.get("selling_helped_cents") or 0)
+    return out
+
+
 def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     from kalshi_bot.weather.dashboard import recent_rows
 
     now = datetime.now(UTC)
-    rows = recent_rows(engine.datalog.dir, {"order", "settle"}, max_files=10_000)
+    rows = recent_rows(engine.datalog.dir, {"order", "settle", "stopcheck"}, max_files=10_000)
     held = {t: p for t, p in engine.ledger.positions.items() if is_fifteen(t)}
     trades = build_trades(rows, set(held), engine.ws.fee_rate)
     today = now.astimezone(SHOW_TZ).date().isoformat()
@@ -195,6 +216,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "all_time": _tally(trades),
         "methods": {m: _tally([t for t in trades if t["method"] == m]) for m in ("25¢", "95¢")},
         "in_play_cents": sum(b["cost_cents"] for b in open_bets),
+        "sell_checks": sell_checks(rows),
+        "waiting_checks": len(engine.fifteen_watch),
         "open": open_bets,
         "closed": [t for t in trades if t["status"] != "open"][:60],
         "markets": markets,
@@ -249,6 +272,9 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div class=g id=today></div>
 <h2>By method (all time)</h2>
 <div class=g id=methods></div>
+<h2>Did selling early help?</h2>
+<div class=sub>For every trade sold before the end, the bot checks how the market finished.</div>
+<div class=g id=checks></div>
 <h2>Open bets <span id=nopen class=dim></span></h2>
 <div id=open></div>
 <h2>Closed trades</h2>
@@ -258,6 +284,7 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <h2>Downloads</h2>
 <div class=sub><a href="/download/trades.csv">trades.csv</a> ·
 <a href="/download/settlements.csv">settlements.csv</a> ·
+<a href="/download/stopcheck.csv">stopcheck.csv</a> ·
 <a href="/classic">old dashboard</a></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -285,6 +312,12 @@ function render(d){
       `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
     card('95¢ method',signed(ms['95¢'].pnl_cents),
       `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  const ck=Object.entries(d.sell_checks||{});
+  $('checks').innerHTML=(ck.length?ck.map(([k,x])=>card(k.charAt(0).toUpperCase()+k.slice(1),
+    (x.helped_cents>=0?'Saved ':'Cost ')+money(Math.abs(x.helped_cents)),
+    `${x.checked} checked · ${x.would_have_won} would have won if held`,cls(x.helped_cents))).join(''):
+    '<div class=empty>Nothing checked yet.</div>')+(d.waiting_checks?
+    `<div class=empty>${d.waiting_checks} sold trade(s) waiting for Kalshi's result.</div>`:'');
   $('nopen').textContent=d.open.length?`(${d.open.length})`:'';
   $('open').innerHTML=d.open.length?d.open.map(b=>
     `<div class="row open"><div class=l><div class=t>${esc(b.name)}${pill(b.side)}${pill(b.method,'m')}</div>`+
@@ -295,7 +328,9 @@ function render(d){
   $('closed').innerHTML=d.closed.length?d.closed.map(t=>
     `<div class="row ${t.status}"><div class=l><div class=t>${esc(t.name)}${pill(t.side)}${pill(t.method,'m')}</div>`+
     `<div class=d>Bought ${t.bought} @ ${t.paid}¢ · ends ${esc(t.ends)}</div>`+
-    `<div class=d>${esc(t.result)}</div></div>`+
+    `<div class=d>${esc(t.result)}</div>`+(t.if_held?`<div class=d>If held: would have `+
+    `<b class=${t.if_held.won?'pos':'neg'}>${t.if_held.won?'WON':'LOST'}</b> (${signed(t.if_held.if_held_cents)}) · `+
+    `selling ${t.if_held.helped_cents>=0?'saved':'cost'} ${money(Math.abs(t.if_held.helped_cents))}</div>`:'')+'</div>'+
     `<div class="r t ${cls(t.pnl)}">${signed(t.pnl)}</div></div>`
   ).join(''):'<div class=empty>No closed trades yet.</div>';
   $('markets').innerHTML=d.markets.length?d.markets.map(m=>

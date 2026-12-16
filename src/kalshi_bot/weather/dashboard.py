@@ -393,6 +393,12 @@ r();setInterval(r,15000);
 </script></body></html>"""  # noqa: RUF001
 
 
+STOPCHECK_COLS = [
+    "t", "ticker", "exit", "side", "contracts", "paid", "sold_at", "result",
+    "would_have_won", "actual_cents", "if_held_cents", "selling_helped_cents",
+]  # fmt: skip
+
+
 class _Handler(BaseHTTPRequestHandler):
     engine: WeatherEngine
 
@@ -406,6 +412,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
                 return self._send(to_csv(rows, ORDER_COLS), "text/csv", "weather_trades.csv")
+            if path == "/download/stopcheck.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"stopcheck"}, max_files=10_000)
+                return self._send(to_csv(rows, STOPCHECK_COLS), "text/csv", "stopcheck.csv")
             if path == "/download/settlements.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"settle"}, max_files=10_000)
                 return self._send(to_csv(rows, SETTLE_COLS), "text/csv", "weather_settlements.csv")
