@@ -1,0 +1,312 @@
+# ruff: noqa: E501  (the page markup below is easier to read unwrapped)
+"""Dashboard for the 15-minute plan: money, open bets, closed trades, markets now.
+
+Each 15-minute market is one trade (the plan buys at most once per market),
+so trades are built by grouping the order and settle log rows by ticker.
+"""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
+
+from kalshi_bot.weather.fees import fee_cents
+from kalshi_bot.weather.fifteen import is_fifteen
+
+if TYPE_CHECKING:
+    from kalshi_bot.weather.engine import WeatherEngine
+
+SHOW_TZ = ZoneInfo("America/Chicago")
+ET = ZoneInfo("America/New_York")
+
+NAMES = {
+    "BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "XRP", "DOGE": "Dogecoin",
+    "HYPE": "Hyperliquid", "BNB": "BNB", "ZEC": "Zcash", "ADA": "Cardano", "BCH": "Bitcoin Cash",
+    "WTI": "Oil (WTI)", "BRENT": "Oil (Brent)", "NATGAS": "Natural gas", "GOLD": "Gold",
+    "SILVER": "Silver", "COPPER": "Copper", "10YRRATE": "10-yr Treasury rate",
+    "30YRRATE": "30-yr Treasury rate", "2YRRATE": "2-yr Treasury rate",
+    "EURUSD": "Euro vs dollar", "USDCAD": "Dollar vs Canadian $", "USDJPY": "Dollar vs yen",
+    "GBPUSD": "Pound vs dollar", "CRYPTOLEAD": "Top crypto", "INX": "S&P 500",
+    "NASDAQ100": "Nasdaq 100",
+}  # fmt: skip
+
+
+def market_name(ticker: str) -> str:
+    """'KXBTC15M-...' -> 'Bitcoin'; 'KXCRYPTOLEAD15M-...-SOL' -> 'Top crypto: SOL'."""
+    parts = ticker.split("-")
+    core = parts[0].upper().removeprefix("KX").removesuffix("15M")
+    name = NAMES.get(core, core)
+    if len(parts) > 2 and parts[-1].isalpha():
+        name += f": {parts[-1]}"
+    return name
+
+
+def side_label(ticker: str, side: str) -> str:
+    """Up/down markets: YES = UP, NO = DOWN. Others keep YES/NO."""
+    parts = ticker.split("-")
+    if len(parts) > 2 and parts[-1].isalpha():
+        return side.upper()
+    return "UP" if side == "yes" else "DOWN"
+
+
+def window_end(ticker: str) -> datetime | None:
+    """'KXBTC15M-26DEC160300-00' -> 3:00 AM New York time on Dec 16, 2026."""
+    m = re.search(r"-(\d{2})([A-Z]{3})(\d{2})(\d{2})(\d{2})", ticker)
+    if not m:
+        return None
+    try:
+        local = datetime.strptime("".join(m.groups()), "%y%b%d%H%M")
+    except ValueError:
+        return None
+    return local.replace(tzinfo=ET)
+
+
+def _clock(dt: datetime | None) -> str:
+    if dt is None:
+        return ""
+    return dt.astimezone(SHOW_TZ).strftime("%-I:%M %p")
+
+
+def build_trades(
+    rows: list[dict[str, Any]], open_tickers: set[str], fee_rate: float
+) -> list[dict[str, Any]]:
+    """One entry per 15-minute market traded, newest first."""
+    by: dict[str, dict[str, Any]] = {}
+    for r in sorted(rows, key=lambda r: str(r.get("t", ""))):
+        ticker = str(r.get("ticker", ""))
+        if not is_fifteen(ticker):
+            continue
+        t = by.setdefault(ticker, {
+            "ticker": ticker, "name": market_name(ticker), "ends": _clock(window_end(ticker)),
+            "method": "", "side": "", "bought": 0, "cost": 0, "sold": 0, "sold_cents": 0,
+            "fees": 0, "gross": 0, "exits": [], "settled": None, "t": r.get("t"),
+        })  # fmt: skip
+        if r.get("type") == "order":
+            n, price = int(r.get("filled") or 0), int(r.get("fill_price") or 0)
+            if n <= 0:
+                continue
+            t["fees"] += fee_cents(price, n, fee_rate)
+            reason = str(r.get("reason", ""))
+            if r.get("action") == "buy":
+                t["method"] = "25¢" if reason.startswith("25c") else "95¢"
+                t["raw_side"] = str(r.get("side", ""))
+                t["side"] = side_label(ticker, t["raw_side"])
+                t["bought"] += n
+                t["cost"] += n * price
+                t["t"] = r.get("t")
+            else:
+                t["sold"] += n
+                t["sold_cents"] += n * price
+                kind = reason.split(":")[0].split(",")[0]
+                t["exits"].append(f"{n} @ {price}¢ ({kind})")
+        elif r.get("type") == "settle":
+            t["gross"] += int(r.get("pnl") or 0)
+            if r.get("result") in ("yes", "no"):
+                t["settled"] = r.get("result")
+    out: list[dict[str, Any]] = []
+    for t in by.values():
+        if not t["bought"]:
+            continue
+        t["paid"] = round(t["cost"] / t["bought"])
+        t["sold_avg"] = round(t["sold_cents"] / t["sold"]) if t["sold"] else None
+        held = t["bought"] - t["sold"]
+        if t["ticker"] in open_tickers:
+            t["status"] = "open"
+            t["result"] = "Open" if not t["sold"] else f"Open ({held} left)"
+            t["pnl"] = None
+        else:
+            t["pnl"] = t["gross"] - t["fees"]
+            if t["settled"] is None:
+                t["status"] = "sold"
+                t["result"] = "Sold " + ", ".join(t["exits"])
+            else:
+                won = t.get("raw_side") == t["settled"]
+                t["status"] = "won" if won else "lost"
+                t["result"] = ("Won at settlement" if won else "Lost at settlement") + (
+                    f" (after selling {t['sold']})" if t["sold"] else ""
+                )
+        out.append(t)
+    out.sort(key=lambda t: str(t["t"]), reverse=True)
+    return out
+
+
+def _tally(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    done = [t for t in trades if t["pnl"] is not None]
+    return {
+        "trades": len(done),
+        "wins": sum(1 for t in done if t["pnl"] > 0),
+        "losses": sum(1 for t in done if t["pnl"] <= 0),
+        "pnl_cents": sum(t["pnl"] for t in done),
+    }
+
+
+def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
+    from kalshi_bot.weather.dashboard import recent_rows
+
+    now = datetime.now(UTC)
+    rows = recent_rows(engine.datalog.dir, {"order", "settle"}, max_files=10_000)
+    held = {t: p for t, p in engine.ledger.positions.items() if is_fifteen(t)}
+    trades = build_trades(rows, set(held), engine.ws.fee_rate)
+    today = now.astimezone(SHOW_TZ).date().isoformat()
+    todays = [
+        t for t in trades
+        if datetime.fromisoformat(str(t["t"])).astimezone(SHOW_TZ).date().isoformat() == today
+    ]  # fmt: skip
+    plans = engine.fifteen_plans
+    open_bets = []
+    for ticker, pos in held.items():
+        p = plans.get(ticker)
+        end = p.close_time if p else window_end(ticker)
+        left = None if end is None else (end - now).total_seconds() / 60
+        open_bets.append({
+            "ticker": ticker, "name": market_name(ticker), "ends": _clock(end),
+            "side": side_label(ticker, "yes" if pos.count > 0 else "no"),
+            "count": abs(pos.count), "paid": round(pos.cost_cents / abs(pos.count)),
+            "cost_cents": pos.cost_cents,
+            "method": ("25¢" if p.leg == "dip" else "95¢") if p and p.leg else "",
+            "bid": p.bid if p else None,
+            "min_left": None if left is None else round(left, 1),
+            "status": "waiting for Kalshi's result" if left is not None and left <= 0
+            else (p.note if p else ""),
+        })  # fmt: skip
+    open_bets.sort(key=lambda b: b["min_left"] if b["min_left"] is not None else 1e9)
+    markets = [
+        {
+            "name": market_name(p.ticker), "ends": _clock(p.close_time),
+            "min_left": round((p.close_time - now).total_seconds() / 60, 1),
+            "trend": p.trend, "note": p.note or "watching",
+            "traded": bool(p.leg),
+        }
+        for p in sorted(plans.values(), key=lambda p: (p.close_time, p.ticker))
+        if p.close_time > now
+    ]  # fmt: skip
+    status = engine.fifteen_status or {}
+    checked = status.get("checked_at")
+    age = None
+    if checked:
+        age = round((now - datetime.fromisoformat(checked)).total_seconds())
+    return {
+        "mode": engine.mode,
+        "checked_ago_s": age,
+        "error": status.get("error") or engine.last_error,
+        "today": _tally(todays),
+        "all_time": _tally(trades),
+        "methods": {m: _tally([t for t in trades if t["method"] == m]) for m in ("25¢", "95¢")},
+        "in_play_cents": sum(b["cost_cents"] for b in open_bets),
+        "open": open_bets,
+        "closed": [t for t in trades if t["status"] != "open"][:60],
+        "markets": markets,
+        "settings": {
+            "dip": f"${engine.ws.fifteen_dip_stake_cents / 100:,.0f} at "
+            f"{engine.ws.fifteen_dip_price}¢ or less, sell at {engine.ws.fifteen_take_profit}¢",
+            "late": f"${engine.ws.fifteen_late_stake_cents / 100:,.0f} at "
+            f"{engine.ws.fifteen_late_price}¢, stop at {engine.ws.fifteen_stop_loss}¢",
+        },
+    }
+
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>15-Minute Bot</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--text:#e6edf3;--dim:#8b949e;
+--good:#3fb950;--bad:#f85149;--warn:#d29922;--link:#58a6ff}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--text);
+margin:0 auto;padding:14px 16px 40px;max-width:920px}
+h1{font-size:22px;margin:4px 0}
+h2{font-size:14px;margin:24px 0 8px;color:var(--dim);text-transform:uppercase;letter-spacing:.05em}
+.sub{color:var(--dim);font-size:13px;margin:4px 0}
+.badge{padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700;
+background:#3fb95033;color:var(--good)}
+.badge.live{background:#f8514933;color:var(--bad)}
+.top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.g{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.k{color:var(--dim);font-size:12px}.v{font-size:24px;font-weight:700;margin-top:2px}
+.small{font-size:13px;color:var(--dim);margin-top:2px}
+.pos{color:var(--good)}.neg{color:var(--bad)}.dim{color:var(--dim)}
+.err{background:#f8514922;border:1px solid var(--bad);border-radius:10px;padding:10px;
+font-size:13px;margin-top:10px;white-space:pre-wrap;word-break:break-word}
+.row{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;
+margin-bottom:6px;display:flex;justify-content:space-between;gap:10px;align-items:center}
+.row .l{min-width:0}.row .r{text-align:right;white-space:nowrap}
+.t{font-weight:600}.d{color:var(--dim);font-size:12px;margin-top:2px}
+.pill{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:999px;
+margin-left:4px;vertical-align:1px}
+.UP,.YES{background:#3fb95026;color:var(--good)}.DOWN,.NO{background:#f8514926;color:var(--bad)}
+.m{background:#1f6feb33;color:var(--link)}
+.won{border-left:4px solid var(--good)}.lost{border-left:4px solid var(--bad)}
+.sold{border-left:4px solid var(--warn)}.open{border-left:4px solid var(--link)}
+a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
+</style></head><body>
+<div class=top><h1>15-Minute Bot</h1><span id=mode class=badge></span></div>
+<div class=sub id=status>Loading…</div>
+<div id=err></div>
+<h2>Today</h2>
+<div class=g id=today></div>
+<h2>By method (all time)</h2>
+<div class=g id=methods></div>
+<h2>Open bets <span id=nopen class=dim></span></h2>
+<div id=open></div>
+<h2>Closed trades</h2>
+<div id=closed></div>
+<h2>Markets right now</h2>
+<div id=markets></div>
+<h2>Downloads</h2>
+<div class=sub><a href="/download/trades.csv">trades.csv</a> ·
+<a href="/download/settlements.csv">settlements.csv</a> ·
+<a href="/classic">old dashboard</a></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const money=c=>(c<0?'-':'')+'$'+(Math.abs(c)/100).toFixed(2);
+const signed=c=>(c>0?'+':'')+money(c);
+const cls=c=>c>0?'pos':c<0?'neg':'';
+const card=(k,v,small,c)=>`<div class=c><div class=k>${k}</div>`+
+`<div class="v ${c||''}">${v}</div>${small?`<div class=small>${small}</div>`:''}</div>`;
+const pill=(s,c)=>s?`<span class="pill ${c||s}">${esc(s)}</span>`:'';
+function render(d){
+  $('mode').textContent=d.mode==='live'?'REAL MONEY':'PAPER MONEY';
+  $('mode').className='badge'+(d.mode==='live'?' live':'');
+  $('status').textContent=d.checked_ago_s==null?'Starting up…':
+    `Last check ${d.checked_ago_s}s ago · updates every 5s`;
+  $('err').innerHTML=d.error?`<div class=err>⚠️ ${esc(d.error)}</div>`:'';
+  const t=d.today,a=d.all_time;
+  $('today').innerHTML=
+    card('Profit today',signed(t.pnl_cents),`All time ${signed(a.pnl_cents)}`,cls(t.pnl_cents))+
+    card('Won / lost today',`${t.wins} / ${t.losses}`,`All time ${a.wins} / ${a.losses}`)+
+    card('Money in open bets',money(d.in_play_cents),`${d.open.length} open`);
+  const ms=d.methods,set=d.settings;
+  $('methods').innerHTML=
+    card('25¢ method',signed(ms['25¢'].pnl_cents),
+      `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
+    card('95¢ method',signed(ms['95¢'].pnl_cents),
+      `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  $('nopen').textContent=d.open.length?`(${d.open.length})`:'';
+  $('open').innerHTML=d.open.length?d.open.map(b=>
+    `<div class="row open"><div class=l><div class=t>${esc(b.name)}${pill(b.side)}${pill(b.method,'m')}</div>`+
+    `<div class=d>${b.count} @ ${b.paid}¢ = ${money(b.cost_cents)} · ends ${esc(b.ends)}`+
+    `${b.min_left>0?` (${b.min_left} min)`:''}</div><div class=d>${esc(b.status)}</div></div>`+
+    `<div class=r>${b.bid!=null?`<div class=t>${b.bid}¢</div><div class=d>now</div>`:''}</div></div>`
+  ).join(''):'<div class=empty>No open bets.</div>';
+  $('closed').innerHTML=d.closed.length?d.closed.map(t=>
+    `<div class="row ${t.status}"><div class=l><div class=t>${esc(t.name)}${pill(t.side)}${pill(t.method,'m')}</div>`+
+    `<div class=d>Bought ${t.bought} @ ${t.paid}¢ · ends ${esc(t.ends)}</div>`+
+    `<div class=d>${esc(t.result)}</div></div>`+
+    `<div class="r t ${cls(t.pnl)}">${signed(t.pnl)}</div></div>`
+  ).join(''):'<div class=empty>No closed trades yet.</div>';
+  $('markets').innerHTML=d.markets.length?d.markets.map(m=>
+    `<div class=row><div class=l><div class=t>${esc(m.name)}</div>`+
+    `<div class=d>${esc(m.note)}</div></div><div class=r><div class=t>${m.min_left} min</div>`+
+    `<div class=d>trend ${esc(m.trend)}</div></div></div>`
+  ).join(''):'<div class=empty>No 15-minute markets open right now.</div>';
+}
+async function tick(){
+  try{const r=await fetch('/api/fifteen',{cache:'no-store'});render(await r.json());}
+  catch(e){$('status').textContent='Cannot reach the bot: '+e;}
+}
+tick();setInterval(tick,5000);
+</script></body></html>"""
