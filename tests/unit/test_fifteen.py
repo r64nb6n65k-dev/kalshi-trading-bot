@@ -377,7 +377,7 @@ def test_comeback_test_buys_trailing_side_and_stays_out_of_ledger(tmp_path: Path
     from kalshi_bot.weather.fifteen_dash import build_fifteen_data
 
     eng = _eng15(tmp_path)
-    eng.ws = eng.ws.model_copy(update={"weather": False})
+    eng.ws = eng.ws.model_copy(update={"weather": False, "comeback": True})
 
     def run(minute: float, yes_bid: int, yes_ask: int, line: float) -> None:
         eng.client.m = mkt(yes_bid, yes_ask)
@@ -413,7 +413,7 @@ def test_comeback_test_buys_trailing_side_and_stays_out_of_ledger(tmp_path: Path
 def test_comeback_skips_too_far_or_too_expensive() -> None:
     from kalshi_bot.weather.engine import WeatherEngine
 
-    eng_like = type("E", (), {"ws": WS})()
+    eng_like = type("E", (), {"ws": WS.model_copy(update={"comeback": True})})()
     p = plan()
     WeatherEngine._comeback_check(eng_like, p, mkt(84, 86), 2.6, "yes", 240)  # type: ignore[arg-type]
     assert p.comeback is None  # 2.6 moves: too far behind
@@ -488,3 +488,34 @@ def test_trades_are_tagged_with_trend(tmp_path: Path) -> None:
     tc = build_fifteen_data(eng)["trend_check"]
     assert tc["late_n"] == 1 and tc["late"]["1h"][0]["won"] == 1
     assert tc["late"]["4h"][2]["trades"] == 1  # "no trend data" for 4h
+
+
+def test_95c_filters() -> None:
+    from kalshi_bot.weather.fifteen import late_filter
+
+    assert WS.comeback is False and WS.fifteen_late_min_moves == 1.5
+    # Currencies and rates: no 95c buys.
+    fx = Plan("KXEURUSD15M-26DEC161015-30", OPEN, CLOSE, None)
+    assert decide(fx, mkt(94, 95), at(11), WS) is None and "currencies" in fx.note
+    # Too close to the line.
+    p = plan()
+    p.sep_now, p.kind = (1.2, 0.05, "yes"), "greater"
+    assert decide(p, mkt(94, 95), at(11), WS) is None and "1.2 moves" in p.note
+    # Far enough, with the trend: buy.
+    p = plan()
+    p.sep_now, p.kind, p.trend_1h = (1.8, 0.1, "yes"), "greater", 0.3
+    buy = decide(p, mkt(94, 95), at(11), WS)
+    assert buy is not None and buy.side is Side.YES
+    # Far enough but against the 1-hour trend (UP while it fell): skip.
+    p = plan()
+    p.sep_now, p.kind, p.trend_1h = (1.8, 0.1, "yes"), "greater", -0.4
+    assert late_filter(p, Side.YES, WS) is not None
+    assert late_filter(p, Side.NO, WS) is None  # DOWN goes with it
+    # No feed (no separation, no trend), not a currency/rate: still allowed.
+    brent = Plan("KXBRENT15M-26DEC161015-15", OPEN, CLOSE, None)
+    assert decide(brent, mkt(94, 95), at(11), WS) is not None
+    # Each switch turns its rule off.
+    off = WS.model_copy(update={"fifteen_late_min_moves": 0, "fifteen_late_with_trend": False,
+                                "fifteen_late_skip": []})  # fmt: skip
+    assert decide(Plan("KXEURUSD15M-26DEC161015-30", OPEN, CLOSE, None), mkt(94, 95), at(11), off)
+    assert late_filter(p, Side.YES, off) is None

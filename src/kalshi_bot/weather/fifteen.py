@@ -36,6 +36,7 @@ from kalshi_bot.exchange.models import Market, Side
 from kalshi_bot.strategies.base import UnderlyingTick
 from kalshi_bot.weather.fees import fee_cents
 from kalshi_bot.weather.settings import WeatherSettings
+from kalshi_bot.weather.trend import side_is_up
 
 
 def is_fifteen(ticker: str) -> bool:
@@ -73,6 +74,8 @@ class Plan:
     recorded: bool = False
     comeback: dict[str, Any] | None = None  # the test buy of the trailing side
     trend_tag: dict[str, Any] | None = None  # 1h / 4h trend when we bought
+    trend_1h: float | None = None  # % change over the last hour, right now
+    kind: str | None = None  # contract kind (greater/less), to tell which side is "up"
 
 
 @dataclass(slots=True)
@@ -127,6 +130,18 @@ def quotes(m: Market, side: Side) -> tuple[int | None, int | None, int | None, i
 def _size(stake_cents: int, price: int, available: int | None) -> int:
     n = stake_cents // price
     return min(n, available) if available else n
+
+
+def late_filter(plan: Plan, side: Side, ws: WeatherSettings) -> str | None:
+    """Why a 95c buy of ``side`` should be skipped, or None to go ahead."""
+    z = plan.sep_now[0] if plan.sep_now else None
+    if ws.fifteen_late_min_moves and z is not None and z < ws.fifteen_late_min_moves:
+        return f"{side.value.upper()} at 95c but only {z:.1f} moves from the line: skip"
+    if ws.fifteen_late_with_trend and plan.trend_1h:
+        up = side_is_up(plan.kind, side.value)
+        if up is not None and (plan.trend_1h > 0) != up:
+            return f"{side.value.upper()} at 95c goes against the 1-hour trend: skip"
+    return None
 
 
 def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | None:
@@ -195,9 +210,17 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
 
     # --- method 2: the 95c finish, last 5 minutes -------------------------
     if left <= ws.fifteen_late_seconds:
+        series = plan.ticker.split("-")[0].upper().removeprefix("KX").removesuffix("15M")
+        if series in ws.fifteen_late_skip:
+            plan.note = "95c method skips currencies and rates"
+            return None
         for side in (Side.YES, Side.NO):
             ask, ask_size, _, _ = quotes(m, side)
             if ask is not None and ws.fifteen_late_min_price <= ask <= ws.fifteen_late_price:
+                why_not = late_filter(plan, side, ws)
+                if why_not:
+                    plan.note = why_not
+                    return None
                 n = _size(ws.fifteen_late_stake_cents, ask, ask_size)
                 if n > 0:
                     return Move(True, side, ask, n, f"95c method: {side.value.upper()} "

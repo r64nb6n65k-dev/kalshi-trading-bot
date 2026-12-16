@@ -325,7 +325,14 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
                 f"stop at {engine.ws.fifteen_stop_loss}¢"
                 if engine.ws.fifteen_use_stop_loss
                 else "no stop loss (ride to the end)"
-            ),
+            )
+            + (
+                f"; needs {engine.ws.fifteen_late_min_moves:g}+ moves from the line"
+                if engine.ws.fifteen_late_min_moves
+                else ""
+            )
+            + ("; only with the 1-hour trend" if engine.ws.fifteen_late_with_trend else "")
+            + ("; no currencies or rates" if engine.ws.fifteen_late_skip else ""),
         },
     }
 

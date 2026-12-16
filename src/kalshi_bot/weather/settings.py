@@ -141,11 +141,27 @@ class WeatherSettings(BaseModel):
     # Comeback test: in the last 5 minutes, buy the side that is BEHIND when it
     # is 0.5-2 moves behind and costs 20c or less. Recorded separately (not in
     # the ledger) so it never changes the 25c / 95c trades.
-    comeback: bool = Field(default=True)
+    comeback: bool = Field(default=False)  # tested Dec 16: -37% on money staked
     comeback_min_moves: float = Field(default=0.5, ge=0)
     comeback_max_moves: float = Field(default=2.0, ge=0)
     comeback_max_price: int = Field(default=20, ge=1, le=99)
     comeback_stake_cents: int = Field(default=2_500, gt=0)
+    # 95c method filters (from Dec 16 paper results):
+    fifteen_late_skip: list[str] = Field(
+        default=[
+            "EURUSD", "GBPUSD", "AUDUSD", "USDCAD", "USDJPY", "USDMXN",
+            "2YRRATE", "5YRRATE", "10YRRATE", "30YRRATE",
+        ],
+        description="Series (without KX/15M) the 95c method never buys: currencies and rates.",
+    )  # fmt: skip
+    fifteen_late_min_moves: float = Field(
+        default=1.5, ge=0,
+        description="95c buys need the price at least this many normal moves from the line "
+        "(only where the bot can measure it). 0 = off.",
+    )  # fmt: skip
+    fifteen_late_with_trend: bool = Field(
+        default=True, description="Skip 95c buys that go against the 1-hour trend."
+    )
     fifteen_use_stop_loss: bool = Field(
         default=False, description="Off: 95c trades ride to the end (price path is recorded)."
     )
