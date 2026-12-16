@@ -1,0 +1,186 @@
+"""Two trading setups modelled on how the owner trades these markets by hand.
+
+Both always get out before the end. Neither rides to settlement.
+
+Chop scalp: the Kalshi price is bouncing all over.
+  * "Choppy" = in the last 3 minutes the price made at least 3 swings of
+    15c or more (up, down, up...).
+  * Buy whichever side dips to 30c or less, sell at +8c, bail 15c below.
+
+Momentum ride: the real price is clearly running one way.
+  * Over the last minute the price moved at least 1.5 normal one-minute
+    moves, at least 60% of the ticks went that way, volume is at least 1.3x
+    its normal pace, and the price is 1.5+ moves clear of the line.
+  * Buy the side it's running toward at 80-92c.
+  * Sell when the last 30 seconds go flat or turn against us, or at 98c;
+    bail 25c below what we paid.
+
+The numbers came from the owner's description and were adjusted with the
+Dec 16 price recordings (a 10c bail got shaken out by normal dips; 20-25c
+didn't). Every one is a setting.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from kalshi_bot.exchange.models import Market, Side
+from kalshi_bot.strategies.base import UnderlyingTick
+from kalshi_bot.weather.fifteen import Move, Plan, _size, quotes
+from kalshi_bot.weather.settings import WeatherSettings
+from kalshi_bot.weather.trend import side_is_up
+
+
+def zigzag_legs(mids: Sequence[float], leg: float) -> int:
+    """How many back-and-forth swings of at least ``leg`` cents (up, down, up = 3)."""
+    if len(mids) < 2:
+        return 0
+    legs, direction = 0, 0
+    hi = lo = mids[0]
+    for x in mids[1:]:
+        if direction == 0:
+            hi, lo = max(hi, x), min(lo, x)
+            if x - lo >= leg:
+                direction, legs, hi = 1, 1, x
+            elif hi - x >= leg:
+                direction, legs, lo = -1, 1, x
+        elif direction == 1:
+            if x > hi:
+                hi = x
+            elif hi - x >= leg:
+                direction, legs, lo = -1, legs + 1, x
+        else:
+            if x < lo:
+                lo = x
+            elif x - lo >= leg:
+                direction, legs, hi = 1, legs + 1, x
+    return legs
+
+
+def momentum(
+    ticks: Sequence[UnderlyingTick], now: datetime, vol: float | None
+) -> dict[str, Any] | None:
+    """Speed, direction, consistency and volume of the real price right now."""
+    if not ticks or vol is None or vol <= 0:
+        return None
+    last = [t for t in ticks if 0 <= (now - t.timestamp).total_seconds() <= 60]
+    if len(last) < 5:
+        return None
+    price = last[-1].price
+    one_min = price * vol * math.sqrt(60)
+    move60 = price - last[0].price
+    half = [t for t in last if (now - t.timestamp).total_seconds() <= 30]
+    move30 = (price - half[0].price) if len(half) >= 2 else 0.0
+    steps = [b.price - a.price for a, b in itertools.pairwise(last) if b.price != a.price]
+    direction = 1 if move60 > 0 else -1 if move60 < 0 else 0
+    same = sum(1 for s in steps if (s > 0) == (direction > 0)) / len(steps) if steps else 0.0
+    recent = [t for t in ticks if 0 <= (now - t.timestamp).total_seconds() <= 900]
+    span_min = max((now - recent[0].timestamp).total_seconds() / 60, 1.0) if recent else 1.0
+    avg_per_min = sum(t.size for t in recent) / span_min if recent else 0.0
+    vol60 = sum(t.size for t in last)
+    return {
+        "dir": direction,
+        "moves": abs(move60) / one_min if one_min else 0.0,
+        "move30": move30 / one_min if one_min else 0.0,  # signed, in 1-min moves
+        "same_way": same,
+        "volume_x": vol60 / avg_per_min if avg_per_min else 0.0,
+    }
+
+
+def _exit(plan: Plan, bid: int, n: int, left: float, why: str) -> Move:
+    return Move(False, plan.side, bid, n, f"{why} (paid {plan.entry}c, {left / 60:.1f} min left)",
+                leg=plan.leg or "")  # fmt: skip
+
+
+def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | None:
+    """Entry or exit for the scalp / momentum setups (one position at a time)."""
+    left = (plan.close_time - now).total_seconds()
+
+    # --- managing a position ---------------------------------------------
+    if plan.count > 0 and plan.side is not None and plan.leg in ("scalp", "momo"):
+        _, _, bid, bid_size = quotes(m, plan.side)
+        plan.bid = bid
+        if not bid:
+            plan.note = "holding: no buyers right now"
+            return None
+        plan.path.append((round(left), bid))
+        n = min(plan.count, bid_size) if bid_size else plan.count
+        if left <= ws.setup_exit_seconds:
+            return _exit(plan, bid, n, left, "closing out before the end")
+        if plan.leg == "scalp":
+            if bid >= plan.entry + ws.scalp_take_profit:
+                return _exit(plan, bid, n, left, f"scalp: took +{bid - plan.entry}c")
+            if bid <= plan.entry - ws.scalp_bail:
+                return _exit(plan, bid, n, left, f"scalp: bail at {bid}c")
+            plan.note = f"scalp: holding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
+            return None
+        # momentum
+        if bid >= ws.momo_take_profit:
+            return _exit(plan, bid, n, left, f"momentum: {bid}c, take it")
+        if bid <= plan.entry - ws.momo_bail:
+            return _exit(plan, bid, n, left, f"momentum: bail at {bid}c")
+        mo = plan.momo or {}
+        held = plan.path[0][0] - left if plan.path else 0
+        up = side_is_up(plan.kind, plan.side.value)
+        if held >= 30 and up is not None and mo:
+            ours = mo["move30"] if up else -mo["move30"]
+            if ours <= ws.momo_slow_moves:
+                return _exit(plan, bid, n, left, f"momentum slowed: {bid}c")
+        plan.note = f"momentum: riding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
+        return None
+
+    if plan.count > 0 or plan.done or plan.trades >= ws.setup_max_trades:
+        return None
+    if left <= ws.setup_no_entry_seconds:
+        plan.note = "too close to the end for a new trade"
+        return None
+
+    # --- momentum ride ----------------------------------------------------
+    mo = plan.momo
+    z = plan.sep_now[0] if plan.sep_now else None
+    if ws.momo and mo and mo["dir"] and z is not None and z >= ws.momo_min_separation:
+        strong = (
+            mo["moves"] >= ws.momo_min_moves
+            and mo["same_way"] >= ws.momo_min_same_way
+            and mo["volume_x"] >= ws.momo_min_volume_x
+        )
+        ahead = plan.sep_now[2] if plan.sep_now else None
+        if strong:
+            for side in (Side.YES, Side.NO):
+                up = side_is_up(plan.kind, side.value)
+                if up is None or (mo["dir"] > 0) != up or side.value != ahead:
+                    continue
+                ask, ask_size, _, _ = quotes(m, side)
+                if ask and ws.momo_min_price <= ask <= ws.momo_max_price:
+                    n = _size(ws.momo_stake_cents, ask, ask_size)
+                    if n > 0:
+                        return Move(True, side, ask, n,
+                                    f"momentum: {side.value.upper()} at {ask}c, "
+                                    f"{mo['moves']:.1f} moves in a minute, "
+                                    f"{mo['same_way']:.0%} ticks same way, "
+                                    f"volume {mo['volume_x']:.1f}x, {z:.1f} moves clear",
+                                    leg="momo")  # fmt: skip
+
+    # --- chop scalp -------------------------------------------------------
+    if ws.scalp:
+        window = [mid for s, mid in plan.kal_hist if s - left <= ws.scalp_window_seconds]
+        swings = zigzag_legs(window, ws.scalp_swing)
+        if swings >= ws.scalp_min_swings:
+            for side in (Side.YES, Side.NO):
+                ask, ask_size, _, _ = quotes(m, side)
+                if ask and ask <= ws.scalp_max_price:
+                    n = _size(ws.scalp_stake_cents, ask, ask_size)
+                    if n > 0:
+                        return Move(True, side, ask, n,
+                                    f"scalp: choppy ({swings} swings of {ws.scalp_swing}c+), "
+                                    f"{side.value.upper()} dipped to {ask}c",
+                                    leg="scalp")  # fmt: skip
+            plan.note = f"choppy ({swings} swings): waiting for a side at {ws.scalp_max_price}c"
+            return None
+    if not plan.note:
+        plan.note = "watching for chop or momentum"
+    return None

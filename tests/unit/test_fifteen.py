@@ -17,7 +17,9 @@ OPEN = datetime(2026, 12, 16, 15, 0, tzinfo=UTC)  # 10:00 AM Eastern
 CLOSE = OPEN + timedelta(minutes=15)
 TICKER = "KXBTC15M-26DEC161015-15"
 # Most tests exercise the 25c method and don't give markets a price feed.
-WS = WeatherSettings(fifteen_dip=True, fifteen_late_require_feed=False)
+WS = WeatherSettings(
+    fifteen_dip=True, fifteen_late=True, fifteen_late_require_feed=False, scalp=False, momo=False
+)
 WS_STOP = WS.model_copy(update={"fifteen_use_stop_loss": True})
 
 
@@ -148,7 +150,12 @@ class FakeFeed:
 
 def _eng15(tmp_path: Path, rising: bool = True):  # type: ignore[no-untyped-def]
     eng = _engine(tmp_path, "paper", [], strategy="live")
-    eng.ws = eng.ws.model_copy(update={"fifteen_dip": True, "fifteen_late_require_feed": False})
+    eng.ws = eng.ws.model_copy(
+        update={
+            "fifteen_dip": True, "fifteen_late": True, "fifteen_late_require_feed": False,
+            "scalp": False, "momo": False, "fifteen_record_seconds": 300.0,
+        }
+    )  # fmt: skip
     eng.client = FakeKalshi15()  # type: ignore[assignment]
     eng.price_feed = FakeFeed(rising)
     return eng
@@ -524,7 +531,7 @@ def test_95c_filters() -> None:
 
 
 def test_25c_method_off_by_default() -> None:
-    off = WeatherSettings(fifteen_late_require_feed=False)
+    off = WeatherSettings(fifteen_late=True, fifteen_late_require_feed=False)
     assert WeatherSettings().fifteen_dip is False
     p = plan("choppy")
     assert decide(p, mkt(23, 25), at(1), off) is None  # no 25c buy
@@ -537,7 +544,7 @@ def test_25c_method_off_by_default() -> None:
 def test_95c_needs_a_price_feed_by_default() -> None:
     from kalshi_bot.weather.fifteen import late_filter
 
-    ws = WeatherSettings()
+    ws = WeatherSettings(fifteen_late=True)
     assert ws.fifteen_late_require_feed is True
     brent = Plan("KXBRENT15M-26DEC161015-15", OPEN, CLOSE, None)  # no feed, no separation
     assert decide(brent, mkt(94, 95), at(11), ws) is None and "no live price" in brent.note

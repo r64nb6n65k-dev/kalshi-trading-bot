@@ -74,7 +74,7 @@ def checkpoint_rows(markets: list[dict[str, Any]]) -> list[dict[str, Any]]:
             s = at_checkpoint(mk.get("samples") or [], secs)
             if s is None or s[4] is None or s[6] is None:
                 continue
-            secs_left, yes_bid, yes_ask, price, z, pct, ahead = s
+            secs_left, yes_bid, yes_ask, price, z, pct, ahead = s[:7]
             leader_ask = yes_ask if ahead == "yes" else (100 - yes_bid if yes_bid else None)
             out.append({
                 "ticker": mk["ticker"], "asset": mk.get("asset"), "checkpoint": secs,

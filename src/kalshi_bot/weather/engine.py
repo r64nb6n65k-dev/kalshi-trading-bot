@@ -86,6 +86,7 @@ from kalshi_bot.weather.prices import (
 )
 from kalshi_bot.weather.separation import MarketLog, separation
 from kalshi_bot.weather.settings import WeatherSettings
+from kalshi_bot.weather.setups import decide_setups, momentum
 from kalshi_bot.weather.simple import decide_simple, forecast_odds
 from kalshi_bot.weather.sports import EspnClient, decided, league_for, match_game, verdicts_for
 from kalshi_bot.weather.stations import (
@@ -1385,7 +1386,18 @@ class WeatherEngine:
                 )
             plan.kind = contract_kind(m)
             plan.trend_1h = self.price_history.change(asset, now, 60) if asset else None
-            move = decide(plan, m, now, self.ws)
+            if m.yes_bid is not None and m.yes_ask:
+                plan.kal_hist.append((round(left), (m.yes_bid + m.yes_ask) / 2))
+                plan.kal_hist = plan.kal_hist[-400:]
+            fresh = bool(ticks) and (now - ticks[-1].timestamp).total_seconds() <= 30
+            plan.momo = momentum(ticks, now, vol_per_sqrt_second(ticks, now)) if fresh else None
+            if plan.leg in ("dip", "late"):
+                move = decide(plan, m, now, self.ws)
+            else:
+                move = decide_setups(plan, m, now, self.ws)
+                old_methods = self.ws.fifteen_dip or self.ws.fifteen_late
+                if move is None and plan.leg is None and old_methods:
+                    move = decide(plan, m, now, self.ws)
             if move is None or self.mode == "log":
                 continue
             await self._fifteen_order(plan, m, move, positions)
@@ -1424,10 +1436,15 @@ class WeatherEngine:
             return
         z, pct, ahead = plan.sep_now or (None, None, None)
         self._comeback_check(plan, m, z, ahead, left)
+        mo = plan.momo or {}
         plan.samples.append([
             round(left), m.yes_bid, m.yes_ask,
             None if price is None else round(price, 6),
             None if z is None else round(z, 2), None if pct is None else round(pct, 4), ahead,
+            # momentum (previous check): signed 1-min move, share of ticks same way, volume x
+            round(mo["moves"] * mo["dir"], 2) if mo else None,
+            round(mo["same_way"], 2) if mo else None,
+            round(mo["volume_x"], 2) if mo else None,
         ])  # fmt: skip
 
     def _comeback_check(
@@ -1514,7 +1531,9 @@ class WeatherEngine:
                 self.price_history.trends(plan.asset, self.now_fn()),
                 side_is_up(contract_kind(m), move.side.value),
             )
-            plan.leg = "dip" if move.price <= self.ws.fifteen_dip_price else "late"
+            plan.leg = move.leg or ("dip" if move.price <= self.ws.fifteen_dip_price else "late")
+            plan.trades += 1
+            plan.path = []
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
             plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
@@ -1533,8 +1552,13 @@ class WeatherEngine:
             w["sold_cents"] += filled * price
             self._save_watch()
             if plan.count <= 0:
-                plan.count, plan.done = 0, True
                 self._log_path(plan, None)
+                if plan.leg in ("scalp", "momo"):
+                    # Setups can trade the same market again (up to setup_max_trades).
+                    plan.count, plan.leg, plan.side, plan.entry, plan.bought = 0, None, None, 0, 0
+                    plan.done = plan.trades >= self.ws.setup_max_trades
+                else:
+                    plan.count, plan.done = 0, True
 
     async def _settle_fifteen(self, now: datetime) -> None:
         """Paper: settle 15-minute bets as soon as Kalshi posts the result
@@ -1565,7 +1589,8 @@ class WeatherEngine:
             return
         low_left, low = min(plan.path, key=lambda p: (p[1], -p[0]))
         self.datalog.write(
-            "path", ticker=plan.ticker, method="25c" if plan.leg == "dip" else "95c",
+            "path", ticker=plan.ticker,
+            method={"dip": "25c", "scalp": "scalp", "momo": "momentum"}.get(plan.leg or "", "95c"),
             side=plan.side.value, paid=plan.entry, contracts=plan.bought, result=result,
             won=None if result is None else plan.side.value == result,
             lowest=low, lowest_secs_left=low_left, highest=max(b for _, b in plan.path),

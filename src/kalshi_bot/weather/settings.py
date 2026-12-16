@@ -140,7 +140,31 @@ class WeatherSettings(BaseModel):
     fifteen_late_price: int = Field(default=95, ge=1, le=99)
     fifteen_late_stake_cents: int = Field(default=100_000, gt=0)
     fifteen_stop_loss: int = Field(default=85, ge=1, le=99)
-    fifteen_record_seconds: float = Field(default=300.0, ge=0)
+    fifteen_record_seconds: float = Field(default=900.0, ge=0)  # whole 15 minutes
+    fifteen_late: bool = Field(default=False, description="The 95c method (replaced by momentum).")
+    # --- the owner's two setups (setups.py) ---------------------------------
+    setup_max_trades: int = Field(default=3, ge=1, description="Trades per market, max.")
+    setup_no_entry_seconds: float = Field(default=60.0, ge=0)
+    setup_exit_seconds: float = Field(default=15.0, ge=0, description="Close out before the end.")
+    scalp: bool = Field(default=True)
+    scalp_window_seconds: float = Field(default=180.0, gt=0)
+    scalp_swing: int = Field(default=15, ge=1)
+    scalp_min_swings: int = Field(default=3, ge=1)
+    scalp_max_price: int = Field(default=30, ge=1, le=99)
+    scalp_take_profit: int = Field(default=8, ge=1)
+    scalp_bail: int = Field(default=15, ge=1)
+    scalp_stake_cents: int = Field(default=10_000, gt=0)
+    momo: bool = Field(default=True)
+    momo_min_moves: float = Field(default=1.5, ge=0, description="1-minute move, in normal moves.")
+    momo_min_same_way: float = Field(default=0.6, ge=0, le=1)
+    momo_min_volume_x: float = Field(default=1.3, ge=0)
+    momo_min_separation: float = Field(default=1.5, ge=0)
+    momo_min_price: int = Field(default=80, ge=1, le=99)
+    momo_max_price: int = Field(default=92, ge=1, le=99)
+    momo_take_profit: int = Field(default=98, ge=1, le=99)
+    momo_bail: int = Field(default=25, ge=1)
+    momo_slow_moves: float = Field(default=0.0, description="Exit when the last 30s gain <= this.")
+    momo_stake_cents: int = Field(default=100_000, gt=0)
     # Comeback test: in the last 5 minutes, buy the side that is BEHIND when it
     # is 0.5-2 moves behind and costs 20c or less. Recorded separately (not in
     # the ledger) so it never changes the 25c / 95c trades.
