@@ -158,7 +158,7 @@ class WeatherSettings(BaseModel):
     momo_min_moves: float = Field(default=1.5, ge=0, description="1-minute move, in normal moves.")
     momo_min_same_way: float = Field(default=0.6, ge=0, le=1)
     momo_min_volume_x: float = Field(default=1.3, ge=0)
-    momo_min_separation: float = Field(default=1.5, ge=0)
+    momo_min_separation: float = Field(default=0.75, ge=0)  # 1.5 left almost no 80-92c buys
     momo_min_price: int = Field(default=80, ge=1, le=99)
     momo_max_price: int = Field(default=92, ge=1, le=99)
     momo_take_profit: int = Field(default=98, ge=1, le=99)
