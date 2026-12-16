@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from kalshi_bot.weather.fees import fee_cents
 from kalshi_bot.weather.fifteen import is_fifteen
+from kalshi_bot.weather.separation import grid
 
 if TYPE_CHECKING:
     from kalshi_bot.weather.engine import WeatherEngine
@@ -83,6 +84,7 @@ def build_trades(
             "method": "", "side": "", "bought": 0, "cost": 0, "sold": 0, "sold_cents": 0,
             "fees": 0, "gross": 0, "exits": [], "settled": None, "t": r.get("t"),
             "if_held": None, "path": [], "lowest": None, "lowest_secs_left": None,
+            "entry_moves": None, "entry_pct": None,
         })  # fmt: skip
         if r.get("type") == "order":
             n, price = int(r.get("filled") or 0), int(r.get("fill_price") or 0)
@@ -106,6 +108,8 @@ def build_trades(
             t["path"] = r.get("path") or []
             t["lowest"] = r.get("lowest")
             t["lowest_secs_left"] = r.get("lowest_secs_left")
+            t["entry_moves"] = r.get("entry_moves")
+            t["entry_pct"] = r.get("entry_pct")
         elif r.get("type") == "stopcheck":
             t["if_held"] = {
                 "won": bool(r.get("would_have_won")),
@@ -259,6 +263,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "in_play_cents": sum(b["cost_cents"] for b in open_bets),
         "sell_checks": sell_checks(rows),
         "stop_lab": stop_lab(rows),
+        "separation": grid(engine.market_log.read()),
         "stop_on": engine.ws.fifteen_use_stop_loss,
         "waiting_checks": len(engine.fifteen_watch),
         "open": open_bets,
@@ -324,6 +329,9 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div class=g id=today></div>
 <h2>By method (all time)</h2>
 <div class=g id=methods></div>
+<h2>Separation: how often the side ahead wins</h2>
+<div class=sub id=sepnote></div>
+<div class=c style="overflow-x:auto"><table id=sep></table></div>
 <h2>Where should the stop loss go?</h2>
 <div class=sub id=labnote></div>
 <div class=c style="overflow-x:auto"><table id=lab></table></div>
@@ -341,6 +349,7 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <a href="/download/settlements.csv">settlements.csv</a> ·
 <a href="/download/stopcheck.csv">stopcheck.csv</a> ·
 <a href="/download/paths.csv">price paths.csv</a> ·
+<a href="/download/separation.csv">separation.csv</a> ·
 <a href="/classic">old dashboard</a></div>
 <script>
 const $=id=>document.getElementById(id);
@@ -381,6 +390,18 @@ function render(d){
       `${ms['25¢'].wins} won · ${ms['25¢'].losses} lost<br>${esc(set.dip)}`,cls(ms['25¢'].pnl_cents))+
     card('95¢ method',signed(ms['95¢'].pnl_cents),
       `${ms['95¢'].wins} won · ${ms['95¢'].losses} lost<br>${esc(set.late)}`,cls(ms['95¢'].pnl_cents));
+  const G=d.separation||{rows:[]};
+  $('sepnote').innerHTML=G.markets?`From ${G.markets} finished 15-minute markets. Rows: how far the real price `+
+    `was from the line, in normal moves (3+ moves = very hard to cross in the time left). Columns: minutes left. `+
+    `Each box: how often the side ahead won, how many times, and its average price. `+
+    `<span class=pos>Green</span> = it won more often than its price, so buying it made money.`:
+    'Fills in as 15-minute markets finish. The bot records the last 5 minutes of every market (crypto has the price feed this needs).';
+  $('sep').innerHTML=G.markets?'<tr><th>Separation</th>'+G.checkpoints.map(c=>`<th>${c} min</th>`).join('')+'</tr>'+
+    G.rows.map(r=>`<tr><td>${esc(r.bucket)}</td>`+r.cells.map(c=>{
+      if(!c.n)return '<td class=dim>—</td>';
+      const pct=Math.round(100*c.won/c.n),edge=c.avg_price==null?0:pct-c.avg_price;
+      return `<td class=${edge>1?'pos':edge<-1?'neg':''}>${pct}% <span class=dim>(${c.n})</span>`+
+        `${c.avg_price!=null?`<div class=d>${c.avg_price}¢</div>`:''}</td>`;}).join('')+'</tr>').join(''):'';
   const L=d.stop_lab||{levels:[]};
   $('labnote').innerHTML=(d.stop_on?'Stop loss is <b>ON</b>. ':'Stop loss is <b>OFF</b>: 95¢ trades ride to the end. ')+
     (L.trades?`Based on ${L.trades} finished 95¢ trades (${L.won} won). For each stop level: how many trades it would have sold, how many of those would have won anyway, and the money versus no stop.`:
@@ -405,6 +426,7 @@ function render(d){
     `<div class="row ${t.status}"><div class=l><div class=t>${esc(t.name)}${pill(t.side)}${pill(t.method,'m')}</div>`+
     `<div class=d>Bought ${t.bought} @ ${t.paid}¢ · ends ${esc(t.ends)}</div>`+
     `<div class=d>${esc(t.result)}${t.lowest!=null?` · lowest ${t.lowest}¢ (${mins(t.lowest_secs_left)})`:''}</div>`+
+    (t.entry_pct!=null?`<div class=d>Separation when bought: ${t.entry_moves!=null?t.entry_moves+' moves, ':''}${t.entry_pct}% from the line</div>`:'')+
     spark(t.path,t.paid)+(t.if_held?`<div class=d>If held: would have `+
     `<b class=${t.if_held.won?'pos':'neg'}>${t.if_held.won?'WON':'LOST'}</b> (${signed(t.if_held.if_held_cents)}) · `+
     `selling ${t.if_held.helped_cents>=0?'saved':'cost'} ${money(Math.abs(t.if_held.helped_cents))}</div>`:'')+'</div>'+

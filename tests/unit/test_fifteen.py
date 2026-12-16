@@ -330,3 +330,43 @@ def test_no_stop_by_default_and_price_path_feeds_the_stop_lab(tmp_path: Path) ->
     assert lab[60]["stopped"] == 0
     assert d["closed"][0]["lowest"] == 70 and len(d["closed"][0]["path"]) == 3
     assert "no stop loss" in d["settings"]["late"]
+
+
+def test_separation_is_recorded_and_tabled(tmp_path: Path) -> None:
+    from kalshi_bot.weather.fifteen_dash import build_fifteen_data
+    from kalshi_bot.weather.separation import BUCKETS, checkpoint_rows, separation
+
+    m = mkt(94, 95)
+    m.floor_strike, m.strike_type = 99_900.0, "greater"
+    s = separation(m, 100_000.0, 5e-5, 120.0)
+    assert s is not None and s.ahead == "yes" and round(s.pct, 3) == 0.1
+    assert s.z is not None and 1.5 < s.z < 2.0  # $100 gap, ~$55 normal move in 2 min
+
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    for minute in (1.0, 10.0, 11.0, 12.0, 13.0, 14.0, 14.5):
+        eng.client.m = mkt(48, 52) if minute < 2 else mkt(94, 95)
+        eng.client.m.floor_strike, eng.client.m.strike_type = 99_900.0, "greater"
+        eng.price_feed.now = at(minute)
+        eng.now_fn = lambda minute=minute: at(minute)
+        asyncio.run(eng.fifteen_cycle())
+    plan = eng.fifteen_plans[TICKER]
+    assert [s[0] for s in plan.samples] == [300, 240, 180, 120, 60, 30]  # last 5 min only
+    assert plan.samples[0][6] == "yes" and plan.line == 99_900.0
+
+    async def settled(ticker: str) -> Market:
+        r = mkt(99, 100)
+        r.result = "yes"
+        return r
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng._last_market_record = float("-inf")
+    asyncio.run(eng._record_markets(CLOSE + timedelta(minutes=1)))
+    rows = checkpoint_rows(eng.market_log.read(max_age_s=0))
+    assert {r["checkpoint"] for r in rows} == {300, 240, 180, 120, 60, 30}
+    assert all(r["leader_won"] and r["leader_ask"] == 95 for r in rows)
+    g = build_fifteen_data(eng)["separation"]
+    assert g["markets"] == 1 and len(g["rows"]) == len(BUCKETS)
+    assert sum(c["n"] for r in g["rows"] for c in r["cells"]) == 6
+    # The 95c buy at 11 min remembered how far ahead it was.
+    assert plan.entry_sep is not None and plan.entry_sep[2] == "yes"
