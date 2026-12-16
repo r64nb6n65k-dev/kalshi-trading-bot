@@ -10,7 +10,7 @@ Chop scalp: the Kalshi price is bouncing all over.
 Momentum ride: the real price is clearly running one way.
   * Over the last minute the price moved at least 1.5 normal one-minute
     moves, at least 60% of the ticks went that way, volume is at least 1.3x
-    its normal pace, and the price is 1.5+ moves clear of the line.
+    its normal pace, and the price is 0.75+ moves clear of the line.
   * Buy the side it's running toward at 80-92c.
   * Sell when the last 30 seconds go flat or turn against us, or at 98c;
     bail 25c below what we paid.
