@@ -25,7 +25,7 @@ def plan() -> Plan:
 def test_defaults_are_the_owner_numbers() -> None:
     assert WS.scalp and WS.momo and not WS.fifteen_late and not WS.fifteen_dip
     assert (WS.scalp_min_price, WS.scalp_take_profit, WS.scalp_bail) == (15, 8, 15)
-    assert WS.momo_slow_seconds == 60 and "BTC" in WS.setup_markets
+    assert WS.momo_slow_seconds == 60 and WS.setup_markets == ["BTC", "ETH"]
     assert WS.momo_min_separation == 0.75
     assert (WS.momo_min_price, WS.momo_max_price, WS.momo_bail, WS.momo_take_profit) == (
         80, 92, 25, 98,
@@ -163,11 +163,12 @@ def test_crypto_only() -> None:
 
     chop = [(600 - 5 * i, mid) for i, mid in enumerate([50, 70, 50, 72, 48, 70, 45])]
     for ticker in ("KXEURUSD15M-26DEC161015-30", "KXGOLD15M-26DEC161015-15",
-                   "KXCRYPTOLEAD15M-26DEC161015-SOL"):  # fmt: skip
+                   "KXCRYPTOLEAD15M-26DEC161015-SOL", "KXSOL15M-26DEC161015-15",
+                   "KXXRP15M-26DEC161015-15"):  # fmt: skip
         p = P(ticker, OPEN, CLOSE, None)
         p.kal_hist = list(chop)
         assert decide_setups(p, mkt(70, 72), at(5.5), WS) is None
-        assert "not a crypto market" in p.note
+        assert "not on the coin list" in p.note
     every = WS.model_copy(update={"setup_markets": []})
     p = P("KXGOLD15M-26DEC161015-15", OPEN, CLOSE, None)
     p.kal_hist = list(chop)

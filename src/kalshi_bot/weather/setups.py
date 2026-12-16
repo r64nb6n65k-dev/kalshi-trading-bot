@@ -1,7 +1,7 @@
 """Two trading setups modelled on how the owner trades these markets by hand.
 
 Both always get out before the end. Neither rides to settlement.
-Crypto markets only (setup_markets).
+Bitcoin and Ethereum only (setup_markets): the coins that fill our orders.
 
 Chop scalp: the Kalshi price is bouncing all over.
   * "Choppy" = in the last 3 minutes the price made at least 3 swings of
@@ -142,7 +142,7 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
         return None
     series = plan.ticker.split("-")[0].upper().removeprefix("KX").removesuffix("15M")
     if ws.setup_markets and series not in ws.setup_markets:
-        plan.note = "not a crypto market: skipped"
+        plan.note = "not on the coin list (BTC/ETH): skipped"
         return None
     if left <= ws.setup_no_entry_seconds:
         plan.note = "too close to the end for a new trade"

@@ -145,8 +145,9 @@ class WeatherSettings(BaseModel):
     # --- the owner's two setups (setups.py) ---------------------------------
     setup_max_trades: int = Field(default=3, ge=1, description="Trades per market, max.")
     setup_markets: list[str] = Field(
-        default=["BTC", "ETH", "SOL", "XRP", "DOGE", "BNB", "HYPE", "NEAR", "ZEC"],
-        description="Series (without KX/15M) the setups trade: crypto only. Empty = every market.",
+        default=["BTC", "ETH"],
+        description="Series (without KX/15M) the setups trade. Bitcoin and Ethereum only: they "
+        "fill our orders. Thin coins filled 11-40% and lost on bails. Empty = every market.",
     )
     setup_no_entry_seconds: float = Field(default=60.0, ge=0)
     setup_exit_seconds: float = Field(default=15.0, ge=0, description="Close out before the end.")
