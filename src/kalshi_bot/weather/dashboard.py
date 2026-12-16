@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from kalshi_bot.telemetry.logging import get_logger
 from kalshi_bot.weather.fees import fee_cents
+from kalshi_bot.weather.fifteen_dash import PAGE, build_fifteen_data
 from kalshi_bot.weather.prices import CRYPTO, INDEXES, asset_for
 from kalshi_bot.weather.sports import league_for
 
@@ -408,7 +409,15 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/settlements.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"settle"}, max_files=10_000)
                 return self._send(to_csv(rows, SETTLE_COLS), "text/csv", "weather_settlements.csv")
+            if path == "/api/fifteen":
+                return self._send(
+                    json.dumps(build_fifteen_data(self.engine), default=str).encode(),
+                    "application/json",
+                )
             if path in ("/", "/index.html"):
+                page = HTML if self.engine.ws.weather else PAGE
+                return self._send(page.encode(), "text/html; charset=utf-8")
+            if path == "/classic":
                 return self._send(HTML.encode(), "text/html; charset=utf-8")
             if path == "/health":
                 return self._send(b"ok", "text/plain")

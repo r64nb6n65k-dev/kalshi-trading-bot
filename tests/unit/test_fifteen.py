@@ -208,3 +208,27 @@ def test_weather_off_cycle_touches_no_weather_markets(tmp_path: Path) -> None:
 
     eng.client.get_all_markets = boom  # type: ignore[method-assign]
     assert asyncio.run(eng.cycle()) == []
+
+
+def test_dashboard_trades_and_page(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    from kalshi_bot.weather.fifteen_dash import PAGE, build_fifteen_data, market_name
+
+    assert market_name("KXBRENT15M-26DEC160300-00") == "Oil (Brent)"
+    assert market_name("KXCRYPTOLEAD15M-26DEC160300-SOL") == "Top crypto: SOL"
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    _run(eng, at(1.0), 23, 25)  # buy 400 UP at 25c
+    _run(eng, at(4.0), 45, 47)  # sold at 45c
+    d = build_fifteen_data(eng)
+    (t,) = d["closed"]
+    assert t["name"] == "Bitcoin" and t["side"] == "UP" and t["method"] == "25¢"
+    assert t["status"] == "sold" and t["pnl"] > 0
+    assert d["methods"]["25¢"]["wins"] == 1 and d["all_time"]["trades"] == 1
+    node = shutil.which("node")
+    if node:
+        js = tmp_path / "p.js"
+        js.write_text(PAGE.split("<script>")[1].split("</script>")[0], encoding="utf-8")
+        assert subprocess.run([node, "--check", str(js)], capture_output=True).returncode == 0

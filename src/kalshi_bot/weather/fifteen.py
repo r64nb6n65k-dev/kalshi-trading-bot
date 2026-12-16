@@ -60,6 +60,7 @@ class Plan:
     count: int = 0  # contracts still held
     done: bool = False  # traded and fully sold: nothing more in this market
     note: str = ""
+    bid: int | None = None  # latest bid for the side we hold
 
 
 @dataclass(slots=True)
@@ -125,6 +126,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
     # --- managing an open position ----------------------------------------
     if plan.count > 0 and plan.side is not None:
         _, _, bid, bid_size = quotes(m, plan.side)
+        plan.bid = bid
         if not bid:
             plan.note = "holding: no buyers right now"
             return None
