@@ -16,7 +16,7 @@ import contextlib
 import json
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -32,6 +32,7 @@ from kalshi_bot.exchange.models import (
     TimeInForce,
 )
 from kalshi_bot.risk.manager import RiskManager
+from kalshi_bot.strategies.base import UnderlyingTick
 from kalshi_bot.telemetry.logging import get_logger
 from kalshi_bot.weather.brackets import WeatherEvent, group_events, parse_event_date
 from kalshi_bot.weather.calibration import CalibrationStore
@@ -76,6 +77,7 @@ from kalshi_bot.weather.prices import (
     price_verdict,
     vol_per_sqrt_second,
 )
+from kalshi_bot.weather.separation import MarketLog, separation
 from kalshi_bot.weather.settings import WeatherSettings
 from kalshi_bot.weather.simple import decide_simple, forecast_odds
 from kalshi_bot.weather.sports import EspnClient, decided, league_for, match_game, verdicts_for
@@ -215,6 +217,8 @@ class WeatherEngine:
         self.fifteen_watch: dict[str, dict[str, Any]] = _load_json(self._watch_path)
         self._last_watch_check = float("-inf")
         self._last_fifteen_settle = float("-inf")
+        self._last_market_record = float("-inf")
+        self.market_log = MarketLog(self.data_dir)
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -1357,12 +1361,14 @@ class WeatherEngine:
                 plan.note = "futures daily break (5-6pm ET): skipped"
                 continue
             elapsed = (now - plan.open_time).total_seconds()
+            left = (close - now).total_seconds()
+            ticks = (
+                self.price_feed.snapshot(PRODUCTS[asset])
+                if asset is not None and self.price_feed is not None
+                else ()
+            )
+            self._record_sample(plan, m, ticks, now, left)
             if elapsed <= self.ws.fifteen_dip_seconds and plan.leg is None:
-                ticks = (
-                    self.price_feed.snapshot(PRODUCTS[asset])
-                    if asset is not None and self.price_feed is not None
-                    else ()
-                )
                 plan.trend = trend_from_ticks(
                     ticks, now, self.ws.fifteen_trend_minutes, self.ws.fifteen_trend_strength
                 )
@@ -1372,6 +1378,7 @@ class WeatherEngine:
             await self._fifteen_order(plan, m, move, positions)
         await self._check_watch(now)
         await self._settle_fifteen(now)
+        await self._record_markets(now)
         cutoff = now - timedelta(hours=1)
         for t in [t for t, p in self.fifteen_plans.items() if p.close_time < cutoff]:
             del self.fifteen_plans[t]
@@ -1386,6 +1393,51 @@ class WeatherEngine:
             }
             for p in sorted(live, key=lambda p: p.close_time)
         ]  # fmt: skip
+
+    def _record_sample(
+        self, plan: Plan, m: Market, ticks: Sequence[UnderlyingTick], now: datetime, left: float
+    ) -> None:
+        """Separation and both sides' prices, every check in the last 5 minutes."""
+        plan.sep_now = None
+        price = None
+        if ticks and (now - ticks[-1].timestamp).total_seconds() <= 30:
+            price = ticks[-1].price
+            sep = separation(m, price, vol_per_sqrt_second(ticks, now), left)
+            if sep is not None:
+                plan.line = sep.line
+                plan.sep_now = (sep.z, sep.pct, sep.ahead)
+        if left > self.ws.fifteen_record_seconds:
+            return
+        z, pct, ahead = plan.sep_now or (None, None, None)
+        plan.samples.append([
+            round(left), m.yes_bid, m.yes_ask,
+            None if price is None else round(price, 6),
+            None if z is None else round(z, 2), None if pct is None else round(pct, 4), ahead,
+        ])  # fmt: skip
+
+    async def _record_markets(self, now: datetime) -> None:
+        """Once Kalshi posts a result, save the market's last-5-minute record."""
+        if time.monotonic() - self._last_market_record < 20:
+            return
+        self._last_market_record = time.monotonic()
+        for plan in list(self.fifteen_plans.values()):
+            if plan.recorded or not plan.samples or plan.close_time > now - timedelta(seconds=20):
+                continue
+            if plan.close_time < now - timedelta(minutes=30):
+                plan.recorded = True  # gave up waiting
+                continue
+            try:
+                m = await self.client.get_market(plan.ticker)
+            except Exception as exc:
+                logger.debug("market record %s failed: %s", plan.ticker, exc)
+                continue
+            if m.result not in ("yes", "no"):
+                continue
+            self.market_log.write({
+                "ticker": plan.ticker, "asset": plan.asset, "line": plan.line,
+                "result": m.result, "traded": plan.leg, "samples": plan.samples,
+            })  # fmt: skip
+            plan.recorded = True
 
     async def _fifteen_order(
         self, plan: Plan, m: Market, move: Move, positions: dict[str, int]
@@ -1409,6 +1461,7 @@ class WeatherEngine:
         if not filled:
             return
         if move.buy:
+            plan.entry_sep = plan.sep_now
             plan.leg = "dip" if move.price <= self.ws.fifteen_dip_price else "late"
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
@@ -1465,6 +1518,9 @@ class WeatherEngine:
             won=None if result is None else plan.side.value == result,
             lowest=low, lowest_secs_left=low_left, highest=max(b for _, b in plan.path),
             path=plan.path,
+            entry_moves=None if plan.entry_sep is None or plan.entry_sep[0] is None
+            else round(plan.entry_sep[0], 2),
+            entry_pct=None if plan.entry_sep is None else round(plan.entry_sep[1], 4),
         )  # fmt: skip
 
     def _save_watch(self) -> None:

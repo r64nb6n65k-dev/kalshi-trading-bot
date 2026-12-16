@@ -30,6 +30,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 
 from kalshi_bot.exchange.models import Market, Side
 from kalshi_bot.strategies.base import UnderlyingTick
@@ -63,6 +64,13 @@ class Plan:
     bid: int | None = None  # latest bid for the side we hold
     # Our side's bid every check while we hold: (seconds left, bid).
     path: list[tuple[int, int]] = field(default_factory=list)
+    # Last 5 minutes, every check, traded or not:
+    # [secs left, yes bid, yes ask, price, moves from line, % from line, side ahead]
+    samples: list[list[Any]] = field(default_factory=list)
+    line: float | None = None
+    sep_now: tuple[float | None, float, str] | None = None  # (moves, %, side ahead)
+    entry_sep: tuple[float | None, float, str] | None = None
+    recorded: bool = False
 
 
 @dataclass(slots=True)

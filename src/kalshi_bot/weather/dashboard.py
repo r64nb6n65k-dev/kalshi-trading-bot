@@ -24,6 +24,7 @@ from kalshi_bot.telemetry.logging import get_logger
 from kalshi_bot.weather.fees import fee_cents
 from kalshi_bot.weather.fifteen_dash import PAGE, build_fifteen_data
 from kalshi_bot.weather.prices import CRYPTO, INDEXES, asset_for
+from kalshi_bot.weather.separation import checkpoint_rows
 from kalshi_bot.weather.sports import league_for
 
 if TYPE_CHECKING:
@@ -393,6 +394,10 @@ r();setInterval(r,15000);
 </script></body></html>"""  # noqa: RUF001
 
 
+SEPARATION_COLS = [
+    "ticker", "asset", "checkpoint", "secs_left", "price", "line", "pct", "z", "ahead",
+    "leader_ask", "yes_bid", "yes_ask", "result", "leader_won",
+]  # fmt: skip
 PATH_COLS = [
     "t", "ticker", "method", "side", "paid", "contracts", "result", "won", "lowest",
     "lowest_secs_left", "highest", "path",
@@ -416,6 +421,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
                 return self._send(to_csv(rows, ORDER_COLS), "text/csv", "weather_trades.csv")
+            if path == "/download/separation.csv":
+                rows = checkpoint_rows(self.engine.market_log.read(max_age_s=0))
+                return self._send(to_csv(rows, SEPARATION_COLS), "text/csv", "separation.csv")
             if path == "/download/paths.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"path"}, max_files=10_000)
                 for r in rows:
