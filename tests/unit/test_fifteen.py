@@ -370,3 +370,54 @@ def test_separation_is_recorded_and_tabled(tmp_path: Path) -> None:
     assert sum(c["n"] for r in g["rows"] for c in r["cells"]) == 6
     # The 95c buy at 11 min remembered how far ahead it was.
     assert plan.entry_sep is not None and plan.entry_sep[2] == "yes"
+
+
+def test_comeback_test_buys_trailing_side_and_stays_out_of_ledger(tmp_path: Path) -> None:
+    from kalshi_bot.weather.dashboard import recent_rows
+    from kalshi_bot.weather.fifteen_dash import build_fifteen_data
+
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+
+    def run(minute: float, yes_bid: int, yes_ask: int, line: float) -> None:
+        eng.client.m = mkt(yes_bid, yes_ask)
+        eng.client.m.floor_strike, eng.client.m.strike_type = line, "greater"
+        eng.price_feed.now = at(minute)
+        eng.now_fn = lambda: at(minute)
+        asyncio.run(eng.fifteen_cycle())
+
+    run(1.0, 48, 52, 100_029.0)
+    run(11.0, 84, 86, 99_990.0)  # UP ahead by ~1 move: DOWN costs 16c -> comeback buy
+    cb = eng.fifteen_plans[TICKER].comeback
+    assert cb is not None and cb["side"] == "no" and cb["price"] == 16
+    assert cb["contracts"] == 2_500 // 16 and 0.5 <= cb["moves"] <= 2.0
+    assert TICKER not in eng.ledger.positions  # not a real position
+    run(12.0, 90, 92, 99_990.0)  # only one per market
+    assert eng.fifteen_plans[TICKER].comeback is cb
+
+    async def settled(ticker: str) -> Market:
+        r = mkt(1, 2)
+        r.result = "no"  # the comeback happened
+        return r
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng._last_market_record = float("-inf")
+    asyncio.run(eng._record_markets(CLOSE + timedelta(minutes=1)))
+    (row,) = recent_rows(eng.datalog.dir, {"comeback"})
+    assert row["won"] is True and row["pnl"] == 84 * cb["contracts"] - cb["fee"]
+    c = build_fifteen_data(eng)["comeback"]
+    assert c["trades"] == 1 and c["wins"] == 1 and c["pnl_cents"] == row["pnl"]
+    assert build_fifteen_data(eng)["all_time"]["trades"] == 0  # kept out of the totals
+
+
+def test_comeback_skips_too_far_or_too_expensive() -> None:
+    from kalshi_bot.weather.engine import WeatherEngine
+
+    eng_like = type("E", (), {"ws": WS})()
+    p = plan()
+    WeatherEngine._comeback_check(eng_like, p, mkt(84, 86), 2.6, "yes", 240)  # type: ignore[arg-type]
+    assert p.comeback is None  # 2.6 moves: too far behind
+    WeatherEngine._comeback_check(eng_like, p, mkt(70, 72), 1.0, "yes", 240)  # type: ignore[arg-type]
+    assert p.comeback is None  # DOWN costs 30c: too expensive
+    WeatherEngine._comeback_check(eng_like, p, mkt(84, 86), 1.0, "yes", 5)  # type: ignore[arg-type]
+    assert p.comeback is None  # last 10 seconds

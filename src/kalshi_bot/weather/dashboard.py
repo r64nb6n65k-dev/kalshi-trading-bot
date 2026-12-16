@@ -394,6 +394,10 @@ r();setInterval(r,15000);
 </script></body></html>"""  # noqa: RUF001
 
 
+COMEBACK_COLS = [
+    "t", "ticker", "side", "price", "contracts", "moves", "secs_left", "fee", "result", "won",
+    "pnl",
+]  # fmt: skip
 SEPARATION_COLS = [
     "ticker", "asset", "checkpoint", "secs_left", "price", "line", "pct", "z", "ahead",
     "leader_ask", "yes_bid", "yes_ask", "result", "leader_won",
@@ -421,6 +425,9 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
                 return self._send(to_csv(rows, ORDER_COLS), "text/csv", "weather_trades.csv")
+            if path == "/download/comeback.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"comeback"}, max_files=10_000)
+                return self._send(to_csv(rows, COMEBACK_COLS), "text/csv", "comeback.csv")
             if path == "/download/separation.csv":
                 rows = checkpoint_rows(self.engine.market_log.read(max_age_s=0))
                 return self._send(to_csv(rows, SEPARATION_COLS), "text/csv", "separation.csv")

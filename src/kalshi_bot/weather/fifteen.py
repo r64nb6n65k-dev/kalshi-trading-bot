@@ -71,6 +71,7 @@ class Plan:
     sep_now: tuple[float | None, float, str] | None = None  # (moves, %, side ahead)
     entry_sep: tuple[float | None, float, str] | None = None
     recorded: bool = False
+    comeback: dict[str, Any] | None = None  # the test buy of the trailing side
 
 
 @dataclass(slots=True)
