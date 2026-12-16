@@ -232,3 +232,61 @@ def test_dashboard_trades_and_page(tmp_path: Path) -> None:
         js = tmp_path / "p.js"
         js.write_text(PAGE.split("<script>")[1].split("</script>")[0], encoding="utf-8")
         assert subprocess.run([node, "--check", str(js)], capture_output=True).returncode == 0
+
+
+def test_stop_loss_checked_against_final_result(tmp_path: Path) -> None:
+    from kalshi_bot.weather.dashboard import recent_rows
+    from kalshi_bot.weather.fifteen_dash import build_fifteen_data
+
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    _run(eng, at(1.0), 48, 52)
+    _run(eng, at(11.0), 94, 95)  # buy 1052 UP at 95c
+    _run(eng, at(12.0), 81, 84)  # stop loss at 81c
+    assert TICKER in eng.fifteen_watch
+
+    async def settled(ticker: str) -> Market:
+        m = mkt(99, 100)
+        m.result = "yes"  # UP won: holding would have paid 100c
+        return m
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng.client.m = mkt(99, 100)
+    eng.now_fn = lambda: CLOSE + timedelta(minutes=2)
+    eng._last_watch_check = float("-inf")  # skip the 20-second wait
+    asyncio.run(eng._check_watch(CLOSE + timedelta(minutes=2)))
+    assert not eng.fifteen_watch
+    (row,) = recent_rows(eng.datalog.dir, {"stopcheck"})
+    assert row["exit"] == "stop loss" and row["would_have_won"] is True
+    assert row["actual_cents"] == (81 - 95) * 1052
+    assert row["if_held_cents"] == 5 * 1052
+    assert row["selling_helped_cents"] == -19 * 1052  # the stop cost $199.88
+    d = build_fifteen_data(eng)
+    assert d["sell_checks"]["stop loss"] == {
+        "checked": 1, "would_have_won": 1, "helped_cents": -19 * 1052,
+    }  # fmt: skip
+    assert d["closed"][0]["if_held"]["won"] is True
+    # Survives a restart: the watch list is saved to disk.
+    assert (eng.data_dir / "fifteen_watch.json").exists()
+
+
+def test_fifteen_bets_settle_right_after_close(tmp_path: Path) -> None:
+    eng = _eng15(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"weather": False})
+    _run(eng, at(1.0), 48, 52)
+    _run(eng, at(11.0), 94, 95)  # buy 1052 UP at 95c
+    assert TICKER in eng.ledger.positions
+
+    async def settled(ticker: str) -> Market:
+        m = mkt(99, 100)
+        m.result = "yes"
+        return m
+
+    eng.client.get_market = settled  # type: ignore[attr-defined]
+    eng._last_fifteen_settle = float("-inf")
+    asyncio.run(eng._settle_fifteen(CLOSE - timedelta(minutes=1)))  # still running
+    assert TICKER in eng.ledger.positions
+    eng._last_fifteen_settle = float("-inf")
+    asyncio.run(eng._settle_fifteen(CLOSE + timedelta(seconds=30)))
+    assert TICKER not in eng.ledger.positions
+    assert eng.ledger.realized_cents > 0  # won: 5c x 1052 minus the fee
