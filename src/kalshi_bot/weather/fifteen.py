@@ -112,9 +112,9 @@ def quotes(m: Market, side: Side) -> tuple[int | None, int | None, int | None, i
     return ask, m.yes_bid_size, bid, m.yes_ask_size
 
 
-def _size(stake_cents: int, price: int, available: int | None, ws: WeatherSettings) -> int:
+def _size(stake_cents: int, price: int, available: int | None) -> int:
     n = stake_cents // price
-    return min(n, available) if available and ws.fifteen_book_limit else n
+    return min(n, available) if available else n
 
 
 def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | None:
@@ -130,7 +130,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
         if not bid:
             plan.note = "holding: no buyers right now"
             return None
-        n = min(plan.count, bid_size) if bid_size and ws.fifteen_book_limit else plan.count
+        n = min(plan.count, bid_size) if bid_size else plan.count
         if plan.leg == "dip":
             if bid >= ws.fifteen_take_profit:
                 return Move(False, plan.side, bid, n, f"take profit: bid {bid}c >= "
@@ -167,7 +167,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
             if not ok:
                 plan.note = f"{side.value.upper()} at {ask}c but trend is {plan.trend}: skip"
                 continue
-            n = _size(ws.fifteen_dip_stake_cents, ask, ask_size, ws)
+            n = _size(ws.fifteen_dip_stake_cents, ask, ask_size)
             if n > 0:
                 return Move(True, side, ask, n, f"25c method: trend {plan.trend}, "
                             f"{side.value.upper()} offered at {ask}c")  # fmt: skip
@@ -184,7 +184,7 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
         for side in (Side.YES, Side.NO):
             ask, ask_size, _, _ = quotes(m, side)
             if ask is not None and ws.fifteen_late_min_price <= ask <= ws.fifteen_late_price:
-                n = _size(ws.fifteen_late_stake_cents, ask, ask_size, ws)
+                n = _size(ws.fifteen_late_stake_cents, ask, ask_size)
                 if n > 0:
                     return Move(True, side, ask, n, f"95c method: {side.value.upper()} "
                                 f"offered at {ask}c with {left / 60:.1f} min left")  # fmt: skip
