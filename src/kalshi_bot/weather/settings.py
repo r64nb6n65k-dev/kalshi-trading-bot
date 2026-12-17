@@ -149,6 +149,24 @@ class WeatherSettings(BaseModel):
         description="Series (without KX/15M) the setups trade. Bitcoin and Ethereum only: they "
         "fill our orders. Thin coins filled 11-40% and lost on bails. Empty = every market.",
     )
+    # --- reading the chart (chart.py) --------------------------------------
+    chart: bool = Field(default=True, description="Use the chart mood to filter setups.")
+    chart_backfill: bool = Field(default=True, description="Load today's candles from Coinbase at start.")
+    chart_trend_moves: float = Field(default=1.0, ge=0, description="30-min trend for up/down.")
+    chart_spike_moves: float = Field(default=4.0, gt=0)
+    chart_wick_moves: float = Field(default=1.0, gt=0)
+    scalp_max_against_trend: float = Field(
+        default=0.5, ge=0, description="No scalp against a 30-min trend this strong."
+    )
+    momo_max_against_trend: float = Field(
+        default=1.0, ge=0, description="No momentum ride against a trend this strong."
+    )
+    pullback: bool = Field(default=True, description="Trend dip-buy setup.")
+    pullback_min_price: int = Field(default=55, ge=1, le=99)
+    pullback_max_price: int = Field(default=75, ge=1, le=99)
+    pullback_take_profit: int = Field(default=10, ge=1)
+    pullback_bail: int = Field(default=20, ge=1)
+    pullback_stake_cents: int = Field(default=50_000, gt=0)
     setup_no_entry_seconds: float = Field(default=60.0, ge=0)
     setup_exit_seconds: float = Field(default=15.0, ge=0, description="Close out before the end.")
     scalp: bool = Field(default=True)

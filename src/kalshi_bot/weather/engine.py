@@ -36,6 +36,7 @@ from kalshi_bot.strategies.base import UnderlyingTick
 from kalshi_bot.telemetry.logging import get_logger
 from kalshi_bot.weather.brackets import WeatherEvent, group_events, parse_event_date
 from kalshi_bot.weather.calibration import CalibrationStore
+from kalshi_bot.weather.chart import ChartHistory, ChartRules, backfill_coinbase
 from kalshi_bot.weather.datalog import DataLog
 from kalshi_bot.weather.fees import fee_cents, fee_per_contract
 from kalshi_bot.weather.fifteen import (
@@ -229,6 +230,7 @@ class WeatherEngine:
         self._last_market_record = float("-inf")
         self.market_log = MarketLog(self.data_dir)
         self.price_history = PriceHistory(self.data_dir / "price_history.json")
+        self.chart_history = ChartHistory(self.data_dir / "chart_bars.json")
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -1364,7 +1366,12 @@ class WeatherEngine:
                     plan.side = Side.YES if held > 0 else Side.NO
                     plan.count = plan.bought = abs(held)
                     plan.entry = round(pos.cost_cents / abs(held)) if pos else 50
-                    plan.leg = "dip" if plan.entry < 50 else "late"
+                    if self.ws.fifteen_dip or self.ws.fifteen_late:
+                        plan.leg = "dip" if plan.entry < 50 else "late"
+                    else:  # the setups (a deploy restarts the bot mid-market)
+                        plan.leg = ("scalp" if plan.entry < 50 else
+                                    "pullback" if plan.entry < 80 else "momo")  # fmt: skip
+                        plan.trades = 1
                 self.fifteen_plans[m.ticker] = plan
             status["markets"] += 1
             if asset is not None and asset not in CRYPTO and in_futures_break(close):
@@ -1379,6 +1386,11 @@ class WeatherEngine:
             )
             if asset is not None and ticks and (now - ticks[-1].timestamp).total_seconds() <= 30:
                 self.price_history.update(asset, ticks[-1].timestamp, ticks[-1].price)
+            if asset is not None and ticks:
+                self.chart_history.add_ticks(asset, ticks)
+            if self.ws.chart:
+                read = self.chart_history.read(asset, now, self._chart_rules())
+                plan.chart = read.as_dict() if read is not None else None
             self._record_sample(plan, m, ticks, now, left)
             if elapsed <= self.ws.fifteen_dip_seconds and plan.leg is None:
                 plan.trend = trend_from_ticks(
@@ -1405,6 +1417,7 @@ class WeatherEngine:
         await self._settle_fifteen(now)
         await self._record_markets(now)
         self.price_history.save(now)
+        self.chart_history.save(now)
         cutoff = now - timedelta(hours=1)
         for t in [t for t, p in self.fifteen_plans.items() if p.close_time < cutoff]:
             del self.fifteen_plans[t]
@@ -1553,7 +1566,7 @@ class WeatherEngine:
             self._save_watch()
             if plan.count <= 0:
                 self._log_path(plan, None)
-                if plan.leg in ("scalp", "momo"):
+                if plan.leg in ("scalp", "momo", "pullback"):
                     # Setups can trade the same market again (up to setup_max_trades).
                     plan.count, plan.leg, plan.side, plan.entry, plan.bought = 0, None, None, 0, 0
                     plan.done = plan.trades >= self.ws.setup_max_trades
@@ -1590,7 +1603,8 @@ class WeatherEngine:
         low_left, low = min(plan.path, key=lambda p: (p[1], -p[0]))
         self.datalog.write(
             "path", ticker=plan.ticker,
-            method={"dip": "25c", "scalp": "scalp", "momo": "momentum"}.get(plan.leg or "", "95c"),
+            method={"dip": "25c", "scalp": "scalp", "momo": "momentum",
+                    "pullback": "trend dip"}.get(plan.leg or "", "95c"),  # fmt: skip
             side=plan.side.value, paid=plan.entry, contracts=plan.bought, result=result,
             won=None if result is None else plan.side.value == result,
             lowest=low, lowest_secs_left=low_left, highest=max(b for _, b in plan.path),
@@ -1649,7 +1663,32 @@ class WeatherEngine:
         if changed:
             self._save_watch()
 
+    def _chart_rules(self) -> ChartRules:
+        return ChartRules(trend_moves=self.ws.chart_trend_moves,
+                          spike_moves=self.ws.chart_spike_moves,
+                          wick_moves=self.ws.chart_wick_moves)  # fmt: skip
+
+    async def _backfill_chart(self) -> None:
+        """Today's 1-minute candles from Coinbase, so a restart doesn't blind the chart."""
+        if not (self.ws.chart and self.ws.chart_backfill):
+            return
+        import httpx
+
+        now = self.now_fn()
+        try:
+            async with httpx.AsyncClient() as client:
+                for asset in self.ws.setup_markets or ("BTC", "ETH"):
+                    if asset in self.chart_history.backfilled:
+                        continue
+                    rows = await backfill_coinbase(client, asset, now)
+                    added = self.chart_history.merge(asset, rows)
+                    self.chart_history.backfilled.add(asset)
+                    logger.warning("chart backfill %s: %d candles", asset, added)
+        except Exception as exc:  # noqa: BLE001 - the live feed builds it anyway
+            logger.warning("chart backfill failed: %s", exc)
+
     async def _fifteen_loop(self) -> None:
+        await self._backfill_chart()
         while self._running:
             try:
                 await self.fifteen_cycle()

@@ -1,6 +1,6 @@
-"""Two trading setups modelled on how the owner trades these markets by hand.
+"""Three trading setups modelled on how the owner trades these markets by hand.
 
-Both always get out before the end. Neither rides to settlement.
+All always get out before the end. None rides to settlement.
 Bitcoin and Ethereum only (setup_markets): the coins that fill our orders.
 
 Chop scalp: the Kalshi price is bouncing all over.
@@ -15,6 +15,17 @@ Momentum ride: the real price is clearly running one way.
   * Buy the side it's running toward at 80-92c.
   * Sell when the last 60 seconds go flat or turn against us, or at 98c;
     bail 25c below what we paid.
+
+Trend dip-buy: the chart (chart.py) says the coin is trending.
+  * Up = above VWAP and the 30-minute trend is 1+ normal moves up (down: mirror).
+  * Buy the trend's side when it pulls back to 55-75c; sell at +10c, bail 20c
+    below, or get out if the 30-minute trend turns against us.
+
+The chart also filters the other two (the 6:33 and 7:25 PM losses on Dec 16
+were scalps betting "down" in the middle of a run up):
+  * Scalp: never against a 30-minute trend of 0.5+ moves, nor in a spike.
+  * Momentum: never against a trend of 1+ moves.
+  * A long wick against the trend ("danger"): no new trades.
 
 The numbers came from the owner's description and were adjusted with the
 Dec 16 price recordings (a 10c bail got shaken out by normal dips; 20-25c
@@ -104,7 +115,7 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
     left = (plan.close_time - now).total_seconds()
 
     # --- managing a position ---------------------------------------------
-    if plan.count > 0 and plan.side is not None and plan.leg in ("scalp", "momo"):
+    if plan.count > 0 and plan.side is not None and plan.leg in ("scalp", "momo", "pullback"):
         _, _, bid, bid_size = quotes(m, plan.side)
         plan.bid = bid
         if not bid:
@@ -120,6 +131,17 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
             if bid <= plan.entry - ws.scalp_bail:
                 return _exit(plan, bid, n, left, f"scalp: bail at {bid}c")
             plan.note = f"scalp: holding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
+            return None
+        if plan.leg == "pullback":
+            if bid >= plan.entry + ws.pullback_take_profit:
+                return _exit(plan, bid, n, left, f"trend dip: took +{bid - plan.entry}c")
+            if bid <= plan.entry - ws.pullback_bail:
+                return _exit(plan, bid, n, left, f"trend dip: bail at {bid}c")
+            up = side_is_up(plan.kind, plan.side.value)
+            trend = (plan.chart or {}).get("trend")
+            if ws.chart and up is not None and trend is not None and (trend < 0 if up else trend > 0):
+                return _exit(plan, bid, n, left, f"trend dip: trend turned ({trend:+.1f}), out at {bid}c")
+            plan.note = f"trend dip: holding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
             return None
         # momentum
         if bid >= ws.momo_take_profit:
@@ -148,6 +170,19 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
         plan.note = "too close to the end for a new trade"
         return None
 
+    chart = plan.chart if ws.chart else None
+    trend = chart.get("trend") if chart else None
+    if chart and chart.get("mood") == "danger" and "wick" in str(chart.get("why")):
+        plan.note = f"chart: {chart['why']}: no new trades"
+        return None
+
+    def against(side: Side, limit: float) -> bool:
+        """Would buying this side bet against a 30-minute trend this strong?"""
+        up = side_is_up(plan.kind, side.value)
+        if trend is None or up is None:
+            return False
+        return (trend >= limit and not up) or (trend <= -limit and up)
+
     # --- momentum ride ----------------------------------------------------
     mo = plan.momo
     z = plan.sep_now[0] if plan.sep_now else None
@@ -163,6 +198,9 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                 up = side_is_up(plan.kind, side.value)
                 if up is None or (mo["dir"] > 0) != up or side.value != ahead:
                     continue
+                if against(side, ws.momo_max_against_trend):
+                    plan.note = f"momentum skipped: against the trend ({trend:+.1f})"
+                    continue
                 ask, ask_size, _, _ = quotes(m, side)
                 if ask and ws.momo_min_price <= ask <= ws.momo_max_price:
                     n = _size(ws.momo_stake_cents, ask, ask_size)
@@ -171,8 +209,25 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                                     f"momentum: {side.value.upper()} at {ask}c, "
                                     f"{mo['moves']:.1f} moves in a minute, "
                                     f"{mo['same_way']:.0%} ticks same way, "
-                                    f"volume {mo['volume_x']:.1f}x, {z:.1f} moves clear",
+                                    f"volume {mo['volume_x']:.1f}x, {z:.1f} moves clear"
+                                    + ("" if trend is None else f", trend {trend:+.1f}"),
                                     leg="momo")  # fmt: skip
+
+    # --- trend dip-buy ----------------------------------------------------
+    mood = chart.get("mood") if chart else None
+    if ws.pullback and mood in ("up", "down"):
+        for side in (Side.YES, Side.NO):
+            up = side_is_up(plan.kind, side.value)
+            if up is None or up != (mood == "up"):
+                continue
+            ask, ask_size, _, _ = quotes(m, side)
+            if ask and ws.pullback_min_price <= ask <= ws.pullback_max_price:
+                n = _size(ws.pullback_stake_cents, ask, ask_size)
+                if n > 0:
+                    return Move(True, side, ask, n,
+                                f"trend dip: {side.value.upper()} pulled back to {ask}c, "
+                                f"chart {mood} ({chart['why']})",
+                                leg="pullback")  # fmt: skip
 
     # --- chop scalp -------------------------------------------------------
     if ws.scalp:
@@ -182,16 +237,24 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
             # The cheaper side, if it's at least 15c (no lottery tickets).
             sides = sorted((Side.YES, Side.NO), key=lambda sd: quotes(m, sd)[0] or 999)
             for side in sides[:1]:
+                if against(side, ws.scalp_max_against_trend):
+                    plan.note = f"scalp skipped: cheap side is against the trend ({trend:+.1f})"
+                    return None
+                if chart and chart.get("spike", 0) >= ws.chart_spike_moves:
+                    plan.note = "scalp skipped: price spiking"
+                    return None
                 ask, ask_size, _, _ = quotes(m, side)
                 if ask and ws.scalp_min_price <= ask <= ws.scalp_max_price:
                     n = _size(ws.scalp_stake_cents, ask, ask_size)
                     if n > 0:
+                        tr = "" if trend is None else f", trend {trend:+.1f}"
                         return Move(True, side, ask, n,
                                     f"scalp: choppy ({swings} swings of {ws.scalp_swing}c+), "
-                                    f"{side.value.upper()} dipped to {ask}c",
+                                    f"{side.value.upper()} dipped to {ask}c{tr}",
                                     leg="scalp")  # fmt: skip
             plan.note = f"choppy ({swings} swings): cheaper side under {ws.scalp_min_price}c"
             return None
     if not plan.note:
-        plan.note = "watching for chop or momentum"
+        plan.note = "watching for chop, momentum or a trend dip" + (
+            f" | chart: {chart['mood']} ({chart['why']})" if chart else "")
     return None

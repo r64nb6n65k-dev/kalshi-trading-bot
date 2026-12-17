@@ -97,6 +97,7 @@ def build_trades(
                 t["method"] = (
                     "Scalp" if reason.startswith("scalp")
                     else "Momentum" if reason.startswith("momentum")
+                    else "Trend dip" if reason.startswith("trend dip")
                     else "25¢" if reason.startswith("25c")
                     else "95¢"
                 )  # fmt: skip
@@ -256,6 +257,25 @@ def trend_check(rows: list[dict[str, Any]]) -> dict[str, Any]:
     } | {"late_n": len(late), "comeback_n": len(cb)}
 
 
+MOOD_WORDS = {"up": "📈 Uptrend", "down": "📉 Downtrend", "chop": "〰️ Choppy",
+              "danger": "⚠️ Careful"}  # fmt: skip
+
+
+def chart_moods(engine: WeatherEngine, now: datetime) -> list[dict[str, Any]]:
+    """What the bot sees on each coin's chart right now."""
+    out = []
+    for asset in engine.ws.setup_markets or sorted(engine.chart_history.bars):
+        r = engine.chart_history.read(asset, now, engine._chart_rules())
+        if r is None:
+            continue
+        out.append({
+            "coin": asset, "mood": MOOD_WORDS.get(r.mood, r.mood), "why": r.why,
+            "price": r.price, "vwap": r.vwap, "trend": r.trend,
+            "minutes": len(engine.chart_history.bars.get(asset, ())),
+        })  # fmt: skip
+    return out
+
+
 def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     from kalshi_bot.weather.dashboard import recent_rows
 
@@ -281,7 +301,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             "side": side_label(ticker, "yes" if pos.count > 0 else "no"),
             "count": abs(pos.count), "paid": round(pos.cost_cents / abs(pos.count)),
             "cost_cents": pos.cost_cents,
-            "method": ("25¢" if p.leg == "dip" else "95¢") if p and p.leg else "",
+            "method": {"dip": "25¢", "late": "95¢", "scalp": "Scalp", "momo": "Momentum",
+                       "pullback": "Trend dip"}.get(p.leg, "") if p and p.leg else "",  # fmt: skip
             "bid": p.bid if p else None,
             "min_left": None if left is None else round(left, 1),
             "status": "waiting for Kalshi's result" if left is not None and left <= 0
@@ -311,7 +332,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "all_time": _tally(trades),
         "methods": {
             m: _tally([t for t in trades if t["method"] == m])
-            for m in ("Scalp", "Momentum", "95¢", "25¢")
+            for m in ("Scalp", "Momentum", "Trend dip", "95¢", "25¢")
         },
         "in_play_cents": sum(b["cost_cents"] for b in open_bets),
         "sell_checks": sell_checks(rows),
@@ -324,12 +345,19 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "open": open_bets,
         "closed": [t for t in trades if t["status"] != "open"][:60],
         "markets": markets,
+        "charts": chart_moods(engine, now),
         "settings": {
             "Scalp": ("" if engine.ws.scalp else "SWITCHED OFF · ")
             + f"choppy ({engine.ws.scalp_min_swings}+ swings of {engine.ws.scalp_swing}¢ in "
             f"{engine.ws.scalp_window_seconds / 60:g} min): ${engine.ws.scalp_stake_cents / 100:,.0f}"
             f" at {engine.ws.scalp_max_price}¢ or less, sell +{engine.ws.scalp_take_profit}¢, "
             f"bail {engine.ws.scalp_bail}¢ below",
+            "Trend dip": ("" if engine.ws.pullback else "SWITCHED OFF · ")
+            + f"chart trending (above/below VWAP, 30-min trend {engine.ws.chart_trend_moves:g}+ "
+            f"moves): ${engine.ws.pullback_stake_cents / 100:,.0f} on the trend's side at "
+            f"{engine.ws.pullback_min_price}-{engine.ws.pullback_max_price}¢, sell "
+            f"+{engine.ws.pullback_take_profit}¢, bail {engine.ws.pullback_bail}¢ below or if the "
+            f"trend turns",
             "Momentum": ("" if engine.ws.momo else "SWITCHED OFF · ")
             + f"running hard ({engine.ws.momo_min_moves:g}+ moves in a minute, "
             f"{engine.ws.momo_min_same_way:.0%} ticks same way, volume "
@@ -403,6 +431,9 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <div id=err></div>
 <h2>Today</h2>
 <div class=g id=today></div>
+<h2>What the bot sees on the chart</h2>
+<div class=sub>Scalps only when it isn't trending against them · momentum only with the trend · trend dip-buys only in a trend · no new trades after a long wick against the trend</div>
+<div class=g id=charts></div>
 <h2>By method (all time)</h2>
 <div class=g id=methods></div>
 <h2>Trend check: with or against the 1-hour and 4-hour trend</h2>
@@ -469,8 +500,11 @@ function render(d){
     card('Profit today',signed(t.pnl_cents),`All time ${signed(a.pnl_cents)}`,cls(t.pnl_cents))+
     card('Won / lost today',`${t.wins} / ${t.losses}`,`All time ${a.wins} / ${a.losses}`)+
     card('Money in open bets',money(d.in_play_cents),`${d.open.length} open`);
-  const ms=d.methods,set=d.settings,mset={'Scalp':set.Scalp,'Momentum':set.Momentum,'95¢':set.late,'25¢':set.dip};
-  $('methods').innerHTML=Object.keys(ms).filter(k=>ms[k].trades||k==='Scalp'||k==='Momentum').map(k=>
+  const fmtp=x=>x==null?'–':Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
+  $('charts').innerHTML=(d.charts||[]).map(c=>card(c.coin,c.mood,
+    `${esc(c.why)}<br>Price ${fmtp(c.price)} · VWAP ${fmtp(c.vwap)}<br>${c.minutes} min of candles`)).join('')||'<div class=sub>No chart yet</div>';
+  const ms=d.methods,set=d.settings,mset={'Scalp':set.Scalp,'Momentum':set.Momentum,'Trend dip':set['Trend dip'],'95¢':set.late,'25¢':set.dip};
+  $('methods').innerHTML=Object.keys(ms).filter(k=>ms[k].trades||k==='Scalp'||k==='Momentum'||k==='Trend dip').map(k=>
     card(k+(k.endsWith('¢')?' method':''),signed(ms[k].pnl_cents),
       `${ms[k].wins} won · ${ms[k].losses} lost<br>${esc(mset[k]||'')}`,cls(ms[k].pnl_cents))).join('');
   const TC=d.trend_check||{};
