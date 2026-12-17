@@ -230,7 +230,8 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                                 leg="pullback")  # fmt: skip
 
     # --- chop scalp -------------------------------------------------------
-    if ws.scalp:
+    scalp_here = not ws.scalp_markets or series in ws.scalp_markets
+    if ws.scalp and scalp_here:
         window = [mid for s, mid in plan.kal_hist if s - left <= ws.scalp_window_seconds]
         swings = zigzag_legs(window, ws.scalp_swing)
         if swings >= ws.scalp_min_swings:

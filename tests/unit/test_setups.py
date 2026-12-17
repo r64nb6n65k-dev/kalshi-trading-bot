@@ -13,7 +13,7 @@ from kalshi_bot.weather.settings import WeatherSettings
 from kalshi_bot.weather.setups import decide_setups, momentum, zigzag_legs
 from tests.unit.test_fifteen import CLOSE, OPEN, TICKER, _eng15, at, mkt
 
-WS = WeatherSettings()
+WS = WeatherSettings(momo=True)  # momentum is off by default; its tests switch it on
 
 
 def plan() -> Plan:
@@ -23,7 +23,9 @@ def plan() -> Plan:
 
 
 def test_defaults_are_the_owner_numbers() -> None:
-    assert WS.scalp and WS.momo and not WS.fifteen_late and not WS.fifteen_dip
+    d = WeatherSettings()
+    assert d.scalp and not d.momo and d.pullback and not d.fifteen_late and not d.fifteen_dip
+    assert d.scalp_markets == ["BTC"]
     assert (WS.scalp_min_price, WS.scalp_take_profit, WS.scalp_bail) == (15, 8, 15)
     assert WS.momo_slow_seconds == 60 and WS.setup_markets == ["BTC", "ETH"]
     assert WS.momo_min_separation == 0.75
@@ -169,7 +171,19 @@ def test_crypto_only() -> None:
         p.kal_hist = list(chop)
         assert decide_setups(p, mkt(70, 72), at(5.5), WS) is None
         assert "not on the coin list" in p.note
-    every = WS.model_copy(update={"setup_markets": []})
+    every = WS.model_copy(update={"setup_markets": [], "scalp_markets": []})
     p = P("KXGOLD15M-26DEC161015-15", OPEN, CLOSE, None)
     p.kal_hist = list(chop)
     assert decide_setups(p, mkt(70, 72), at(5.5), every) is not None
+
+
+def test_scalp_is_bitcoin_only() -> None:
+    from tests.unit.test_fifteen import mkt as m2
+
+    p = plan()
+    p.ticker = "KXETH15M-26DEC161015-15"
+    p.kal_hist = [(600 - 5 * i, mid) for i, mid in enumerate([50, 70, 50, 72, 48, 70, 45])]
+    assert decide_setups(p, m2(70, 72), at(5.5), WS) is None
+    q = plan()
+    q.kal_hist = list(p.kal_hist)
+    assert decide_setups(q, m2(70, 72), at(5.5), WS) is not None  # Bitcoin still scalps

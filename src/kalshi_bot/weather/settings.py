@@ -161,6 +161,11 @@ class WeatherSettings(BaseModel):
     momo_max_against_trend: float = Field(
         default=1.0, ge=0, description="No momentum ride against a trend this strong."
     )
+    scalp_markets: list[str] = Field(
+        default=["BTC"],
+        description="Coins the scalp trades. Ethereum scalps went 5 of 16 for -$538 on Dec 17: "
+        "too few buyers when a bail is needed. Empty = every setup coin.",
+    )
     pullback: bool = Field(default=True, description="Trend dip-buy setup.")
     pullback_min_price: int = Field(default=55, ge=1, le=99)
     pullback_max_price: int = Field(default=75, ge=1, le=99)
@@ -178,7 +183,11 @@ class WeatherSettings(BaseModel):
     scalp_take_profit: int = Field(default=8, ge=1)
     scalp_bail: int = Field(default=15, ge=1)
     scalp_stake_cents: int = Field(default=10_000, gt=0)
-    momo: bool = Field(default=True)
+    momo: bool = Field(
+        default=False,
+        description="Off: Dec 17 overnight it went 4 of 16 for -$1,019. Buying at 80-92c risks "
+        "15-30c to make 5-10c.",
+    )
     momo_min_moves: float = Field(default=1.5, ge=0, description="1-minute move, in normal moves.")
     momo_min_same_way: float = Field(default=0.6, ge=0, le=1)
     momo_min_volume_x: float = Field(default=1.3, ge=0)

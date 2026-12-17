@@ -7,8 +7,10 @@ so trades are built by grouping the order and settle log rows by ticker.
 
 from __future__ import annotations
 
+import os
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
@@ -152,6 +154,13 @@ def build_trades(
         out.append(t)
     out.sort(key=lambda t: str(t["t"]), reverse=True)
     return out
+
+
+def storage_status(data_dir: Path) -> dict[str, Any]:
+    """Is the history on a Railway volume, or wiped on every deploy?"""
+    volume = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+    persistent = volume is not None and data_dir.resolve().is_relative_to(Path(volume).resolve())
+    return {"path": str(data_dir), "volume": volume, "persistent": persistent}
 
 
 def _tally(trades: list[dict[str, Any]]) -> dict[str, Any]:
@@ -335,6 +344,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "error": status.get("error") or engine.last_error,
         "today": _tally(todays),
         "all_time": _tally(trades),
+        "since": min((str(t["t"]) for t in trades), default=None),
+        "storage": storage_status(engine.data_dir),
         "methods": {
             m: _tally([t for t in trades if t["method"] == m])
             for m in ("Scalp", "Momentum", "Trend dip", "95¢", "25¢")
@@ -353,6 +364,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "charts": chart_moods(engine, now),
         "settings": {
             "Scalp": ("" if engine.ws.scalp else "SWITCHED OFF · ")
+            + (f"{'/'.join(engine.ws.scalp_markets)} only · " if engine.ws.scalp_markets else "")
             + f"choppy ({engine.ws.scalp_min_swings}+ swings of {engine.ws.scalp_swing}¢ in "
             f"{engine.ws.scalp_window_seconds / 60:g} min): ${engine.ws.scalp_stake_cents / 100:,.0f}"
             f" at {engine.ws.scalp_max_price}¢ or less, sell +{engine.ws.scalp_take_profit}¢, "
@@ -504,9 +516,11 @@ function render(d){
     `Last check ${d.checked_ago_s}s ago · updates every 5s`;
   $('err').innerHTML=d.error?`<div class=err>⚠️ ${esc(d.error)}</div>`:'';
   const t=d.today,a=d.all_time;
+    const since=d.since?new Date(d.since).toLocaleString([],{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}):'–';
+    const keep=d.storage&&d.storage.persistent?'':'<br><span class=neg>⚠️ resets on every update (no Railway volume)</span>';
   $('today').innerHTML=
-    card('Profit today',signed(t.pnl_cents),`All time ${signed(a.pnl_cents)}`,cls(t.pnl_cents))+
-    card('Won / lost today',`${t.wins} / ${t.losses}`,`All time ${a.wins} / ${a.losses}`)+
+    card('Profit today',signed(t.pnl_cents),`${t.wins} won / ${t.losses} lost today`,cls(t.pnl_cents))+
+    card('Total profit',signed(a.pnl_cents),`${a.wins} won / ${a.losses} lost · since ${since}${keep}`,cls(a.pnl_cents))+
     card('Money in open bets',money(d.in_play_cents),`${d.open.length} open`);
   const fmtp=x=>x==null?'–':Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
   $('charts').innerHTML=(d.charts||[]).map(c=>card(c.coin,c.mood,

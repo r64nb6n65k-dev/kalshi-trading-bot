@@ -14,7 +14,7 @@ from kalshi_bot.weather.setups import decide_setups
 from tests.unit.test_fifteen import CLOSE, at, mkt
 from tests.unit.test_setups import plan
 
-WS = WeatherSettings()
+WS = WeatherSettings(momo=True)
 DAY = 29_000_000 - 29_000_000 % 1440  # a UTC midnight, in unix minutes
 
 
