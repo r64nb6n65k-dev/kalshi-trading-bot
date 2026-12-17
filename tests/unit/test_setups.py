@@ -187,3 +187,16 @@ def test_scalp_is_bitcoin_only() -> None:
     q = plan()
     q.kal_hist = list(p.kal_hist)
     assert decide_setups(q, m2(70, 72), at(5.5), WS) is not None  # Bitcoin still scalps
+
+
+def test_no_scalp_in_the_last_three_minutes() -> None:
+    from tests.unit.test_fifteen import mkt as m2
+
+    chop = [(600 - 5 * i, mid) for i, mid in enumerate([50, 70, 50, 72, 48, 70, 45])]
+    late = [(170 - 5 * i, mid) for i, mid in enumerate([50, 70, 50, 72, 48, 70, 45])]
+    p = plan()
+    p.kal_hist = list(late)
+    assert decide_setups(p, m2(70, 72), CLOSE - timedelta(seconds=150), WS) is None
+    q = plan()
+    q.kal_hist = list(chop)
+    assert decide_setups(q, m2(70, 72), at(5.5), WS) is not None  # 9.5 min left: fine

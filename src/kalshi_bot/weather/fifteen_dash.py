@@ -365,6 +365,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "settings": {
             "Scalp": ("" if engine.ws.scalp else "SWITCHED OFF · ")
             + (f"{'/'.join(engine.ws.scalp_markets)} only · " if engine.ws.scalp_markets else "")
+            + f"not in the last {engine.ws.scalp_no_entry_seconds / 60:g} min · "
             + f"choppy ({engine.ws.scalp_min_swings}+ swings of {engine.ws.scalp_swing}¢ in "
             f"{engine.ws.scalp_window_seconds / 60:g} min): ${engine.ws.scalp_stake_cents / 100:,.0f}"
             f" at {engine.ws.scalp_max_price}¢ or less, sell +{engine.ws.scalp_take_profit}¢, "
