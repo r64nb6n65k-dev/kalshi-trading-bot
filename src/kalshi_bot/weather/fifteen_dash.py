@@ -257,6 +257,11 @@ def trend_check(rows: list[dict[str, Any]]) -> dict[str, Any]:
     } | {"late_n": len(late), "comeback_n": len(cb)}
 
 
+def _on_list(ticker: str, coins: list[str]) -> bool:
+    series = ticker.split("-")[0].upper().removeprefix("KX").removesuffix("15M")
+    return not coins or series in coins
+
+
 MOOD_WORDS = {"up": "📈 Uptrend", "down": "📉 Downtrend", "chop": "〰️ Choppy",
               "danger": "⚠️ Careful"}  # fmt: skip
 
@@ -317,7 +322,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             "traded": bool(p.leg),
         }
         for p in sorted(plans.values(), key=lambda p: (p.close_time, p.ticker))
-        if p.close_time > now
+        if p.close_time > now and (p.leg or _on_list(p.ticker, engine.ws.setup_markets))
     ]  # fmt: skip
     status = engine.fifteen_status or {}
     checked = status.get("checked_at")
@@ -343,7 +348,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "stop_on": engine.ws.fifteen_use_stop_loss,
         "waiting_checks": len(engine.fifteen_watch),
         "open": open_bets,
-        "closed": [t for t in trades if t["status"] != "open"][:60],
+        "closed": [t for t in trades if t["status"] != "open"][:20],
         "markets": markets,
         "charts": chart_moods(engine, now),
         "settings": {
@@ -425,6 +430,8 @@ svg.spark{display:block;width:100%;height:56px;margin-top:6px}
 .won{border-left:4px solid var(--good)}.lost{border-left:4px solid var(--bad)}
 .sold{border-left:4px solid var(--warn)}.open{border-left:4px solid var(--link)}
 a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
+details.old{margin-top:28px;border-top:1px solid var(--line);padding-top:6px}
+details.old>summary{color:var(--dim);font-size:13px;cursor:pointer;padding:8px 0}
 </style></head><body>
 <div class=top><h1>15-Minute Bot</h1><span id=mode class=badge></span></div>
 <div class=sub id=status>Loading…</div>
@@ -432,41 +439,42 @@ a{color:var(--link)}.empty{color:var(--dim);font-size:14px;padding:6px 2px}
 <h2>Today</h2>
 <div class=g id=today></div>
 <h2>What the bot sees on the chart</h2>
-<div class=sub>Scalps only when it isn't trending against them · momentum only with the trend · trend dip-buys only in a trend · no new trades after a long wick against the trend</div>
 <div class=g id=charts></div>
-<h2>By method (all time)</h2>
+<h2>Open bets <span id=nopen class=dim></span></h2>
+<div id=open></div>
+<h2>By setup (all time)</h2>
 <div class=g id=methods></div>
+<h2>Last 20 closed trades</h2>
+<div id=closed></div>
+<h2>Bitcoin &amp; Ethereum markets right now</h2>
+<div id=markets></div>
+<h2>Downloads</h2>
+<div class=sub><a href="/download/trades.csv">trades.csv</a> ·
+<a href="/download/settlements.csv">settlements.csv</a> ·
+<a href="/download/recording.jsonl">full recording</a></div>
+<details class=old><summary>Old research (stop loss, separation, trend and comeback tests) ▸</summary>
+<h2>Did selling early help?</h2>
+<div class=sub>For every trade sold before the end, the bot checks how the market finished.</div>
+<div class=g id=checks></div>
+<h2>Where should the stop loss go?</h2>
+<div class=sub id=labnote></div>
+<div class=c style="overflow-x:auto"><table id=lab></table></div>
+<h2>Separation: how often the side ahead wins</h2>
+<div class=sub id=sepnote></div>
+<div class=c style="overflow-x:auto"><table id=sep></table></div>
 <h2>Trend check: with or against the 1-hour and 4-hour trend</h2>
-<div class=sub>Record only: nothing is filtered. Each trade is tagged with the direction the price moved over the last hour and last 4 hours when it was bought.</div>
+<div class=sub>Each trade is tagged with the direction the price moved over the last hour and last 4 hours when it was bought.</div>
 <div id=trend></div>
 <h2>Comeback test (paper, kept separate)</h2>
 <div class=sub id=cbnote></div>
 <div class=g id=cbcards></div>
 <div id=cblist style="margin-top:8px"></div>
-<h2>Separation: how often the side ahead wins</h2>
-<div class=sub id=sepnote></div>
-<div class=c style="overflow-x:auto"><table id=sep></table></div>
-<h2>Where should the stop loss go?</h2>
-<div class=sub id=labnote></div>
-<div class=c style="overflow-x:auto"><table id=lab></table></div>
-<h2>Did selling early help?</h2>
-<div class=sub>For every trade sold before the end, the bot checks how the market finished.</div>
-<div class=g id=checks></div>
-<h2>Open bets <span id=nopen class=dim></span></h2>
-<div id=open></div>
-<h2>Closed trades</h2>
-<div id=closed></div>
-<h2>Markets right now</h2>
-<div id=markets></div>
-<h2>Downloads</h2>
-<div class=sub><a href="/download/trades.csv">trades.csv</a> ·
-<a href="/download/settlements.csv">settlements.csv</a> ·
-<a href="/download/stopcheck.csv">stopcheck.csv</a> ·
+<div class=sub style="margin-top:14px"><a href="/download/stopcheck.csv">stopcheck.csv</a> ·
 <a href="/download/paths.csv">price paths.csv</a> ·
 <a href="/download/separation.csv">separation.csv</a> ·
-<a href="/download/recording.jsonl">full recording</a> ·
 <a href="/download/comeback.csv">comeback.csv</a> ·
 <a href="/classic">old dashboard</a></div>
+</details>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -504,8 +512,8 @@ function render(d){
   $('charts').innerHTML=(d.charts||[]).map(c=>card(c.coin,c.mood,
     `${esc(c.why)}<br>Price ${fmtp(c.price)} · VWAP ${fmtp(c.vwap)}<br>${c.minutes} min of candles`)).join('')||'<div class=sub>No chart yet</div>';
   const ms=d.methods,set=d.settings,mset={'Scalp':set.Scalp,'Momentum':set.Momentum,'Trend dip':set['Trend dip'],'95¢':set.late,'25¢':set.dip};
-  $('methods').innerHTML=Object.keys(ms).filter(k=>ms[k].trades||k==='Scalp'||k==='Momentum'||k==='Trend dip').map(k=>
-    card(k+(k.endsWith('¢')?' method':''),signed(ms[k].pnl_cents),
+  $('methods').innerHTML=['Scalp','Momentum','Trend dip'].filter(k=>ms[k]).map(k=>
+    card(k,signed(ms[k].pnl_cents),
       `${ms[k].wins} won · ${ms[k].losses} lost<br>${esc(mset[k]||'')}`,cls(ms[k].pnl_cents))).join('');
   const TC=d.trend_check||{};
   const ttable=(title,data,n)=>`<div class=c style="overflow-x:auto;margin-bottom:8px"><div class=k>${title} · ${n} finished</div>`+
