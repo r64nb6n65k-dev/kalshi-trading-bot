@@ -182,6 +182,12 @@ class WeatherSettings(BaseModel):
     scalp_max_price: int = Field(default=30, ge=1, le=99)  # Dec 16 replay: 30 beat 35-50
     scalp_take_profit: int = Field(default=8, ge=1)
     scalp_bail: int = Field(default=15, ge=1)
+    scalp_no_entry_seconds: float = Field(
+        default=180.0,
+        ge=0,
+        description="No new scalp in the last 3 minutes. Dec 17 BTC scalps bought with under "
+        "3 min left: 6 of 13 won, -$108; with 3+ min left: 10 of 11 won, +$384.",
+    )
     scalp_stake_cents: int = Field(default=10_000, gt=0)
     momo: bool = Field(
         default=False,

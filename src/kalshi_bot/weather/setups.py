@@ -231,6 +231,8 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
 
     # --- chop scalp -------------------------------------------------------
     scalp_here = not ws.scalp_markets or series in ws.scalp_markets
+    if scalp_here and left <= ws.scalp_no_entry_seconds:
+        scalp_here = False  # too close to the end: prices jump to 0/100, no bounce left
     if ws.scalp and scalp_here:
         window = [mid for s, mid in plan.kal_hist if s - left <= ws.scalp_window_seconds]
         swings = zigzag_legs(window, ws.scalp_swing)
