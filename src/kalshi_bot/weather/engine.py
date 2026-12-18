@@ -42,6 +42,7 @@ from kalshi_bot.weather.fees import fee_cents, fee_per_contract
 from kalshi_bot.weather.fifteen import (
     Move,
     Plan,
+    book_quotes,
     decide,
     is_fifteen,
     quotes,
@@ -1517,23 +1518,67 @@ class WeatherEngine:
                 self.datalog.write("comeback", ticker=plan.ticker, result=m.result,
                                    won=won, pnl=pnl, **cb)  # fmt: skip
 
+    async def _fresh_order(self, plan: Plan, m: Market, move: Move) -> tuple[int, int, int] | None:
+        """Re-price a 15-minute order off the live order book.
+
+        The market list the bot polls can be seconds old, and a dip is often gone
+        by the time an order lands (Dec 18 live: 4 BTC buys in 20 s, 0 filled).
+        Returns (limit, count, paper fill price), or None to skip this order.
+        """
+        if not self.ws.fresh_quotes:
+            return move.price, move.count, move.price
+        try:
+            book = await self.client.get_orderbook(m.ticker)
+        except Exception:  # noqa: BLE001 - fall back to the market list's price
+            book = None
+        q = book_quotes(book, move.side)
+        if q is None:
+            return move.price, move.count, move.price
+        ask, ask_size, bid, _ = q
+        if move.buy:
+            lo, hi = (
+                (self.ws.pullback_min_price, self.ws.pullback_max_price)
+                if move.leg == "pullback" else (1, move.price + self.ws.order_buy_slip)
+            )  # fmt: skip
+            if not ask or not lo <= ask <= hi:
+                plan.note = f"dip gone: ask now {ask or 'none'}c (saw {move.price}c)"
+                return None
+            limit = min(ask + self.ws.order_buy_slip, hi)
+            stake = move.price * move.count
+            count = max(0, stake // limit)
+            if self.mode == "paper" and ask_size:
+                count = min(count, ask_size)
+            return (limit, count, ask) if count > 0 else None
+        if not bid:
+            plan.note = "no buyers in the book right now"
+            return None
+        urgent = not any(w in move.reason for w in ("took", "take it"))
+        limit = max(1, bid - self.ws.order_bail_slip) if urgent else bid
+        return limit, move.count, bid
+
     async def _fifteen_order(
         self, plan: Plan, m: Market, move: Move, positions: dict[str, int]
     ) -> None:
         action = Action.BUY if move.buy else Action.SELL
+        fresh = await self._fresh_order(plan, m, move)
+        if fresh is None:
+            return
+        limit, count, paper_price = fresh
         order = OrderRequest(
             ticker=m.ticker,
             action=action,
             side=move.side,
-            count=move.count,
+            count=count,
             type=OrderType.LIMIT,
-            yes_price=move.price if move.side is Side.YES else None,
-            no_price=move.price if move.side is Side.NO else None,
+            yes_price=limit if move.side is Side.YES else None,
+            no_price=limit if move.side is Side.NO else None,
             time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
             exchange_index=m.exchange_index,
         )
+        # Paper fills at the book's real price; live sends the limit and Kalshi
+        # fills at the best price available (reported back by _execute).
         d = Decision(order=order, reason=move.reason, kind="entry" if move.buy else "exit",
-                     price=move.price)  # fmt: skip
+                     price=paper_price if self.mode == "paper" else limit)  # fmt: skip
         filled, price = await self._execute(d, positions, m.event_ticker or m.ticker,
                                             check_risk=False)  # fmt: skip
         if not filled:

@@ -239,3 +239,39 @@ def decide(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | 
     else:
         plan.note = "no 25c dip: waiting for the last 5 min"
     return None
+
+
+def _book_levels(book: dict[str, Any], key: str) -> list[tuple[int, int]]:
+    """Bids on one side of a Kalshi order book as (price in cents, contracts)."""
+    out: list[tuple[int, int]] = []
+    rows = book.get(key) or []
+    for row in rows:
+        try:
+            out.append((int(row[0]), int(float(row[1]))))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if not out:
+        for row in book.get(f"{key}_dollars") or []:
+            try:
+                out.append((round(float(row[0]) * 100), int(float(row[1]))))
+            except (TypeError, ValueError, IndexError):
+                continue
+    return [(p, q) for p, q in out if 0 < p < 100 and q > 0]
+
+
+def book_quotes(book: dict[str, Any] | None, side: Side) -> tuple[int, int, int, int] | None:
+    """(ask, ask_size, bid, bid_size) for one side, from a live order book.
+
+    Kalshi's book only lists bids: buying YES takes the best NO bid (ask = 100 -
+    NO bid) and the other way round. Zero means nothing there. None = no book.
+    """
+    if not book:
+        return None
+    yes, no = _book_levels(book, "yes"), _book_levels(book, "no")
+    if not yes and not no:
+        return None
+    mine, other = (yes, no) if side is Side.YES else (no, yes)
+    bid, bid_size = max(mine) if mine else (0, 0)
+    top = max(other) if other else (0, 0)
+    ask, ask_size = (100 - top[0], top[1]) if top[0] else (0, 0)
+    return ask, ask_size, bid, bid_size
