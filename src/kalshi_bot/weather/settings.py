@@ -125,6 +125,20 @@ class WeatherSettings(BaseModel):
     # --- the 15-minute plan (fifteen.py) ---------------------------------
     fifteen: bool = Field(default=True, description="Run the 15-minute plan on every 15M market.")
     fifteen_poll_seconds: float = Field(default=3.0, gt=0)
+    fresh_quotes: bool = Field(
+        default=True,
+        description="Read the market's live order book right before each 15-minute order "
+        "instead of trusting the 3-second-old market list (Dec 18: live dip buys missed).",
+    )
+    order_buy_slip: int = Field(
+        default=2, ge=0, description="Buy limit up to this many cents above the fresh ask."
+    )
+    order_bail_slip: int = Field(
+        default=5,
+        ge=0,
+        description="Bails and end-of-market exits sell down to this many cents below the "
+        "fresh bid, so an exit isn't missed in a fast drop. Take-profits use the bid.",
+    )
     fifteen_trend_minutes: float = Field(default=15.0, gt=0)
     fifteen_trend_strength: float = Field(default=0.6, gt=0, le=1)
     fifteen_dip: bool = Field(
