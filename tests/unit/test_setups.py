@@ -13,7 +13,7 @@ from kalshi_bot.weather.settings import WeatherSettings
 from kalshi_bot.weather.setups import decide_setups, momentum, zigzag_legs
 from tests.unit.test_fifteen import CLOSE, OPEN, TICKER, _eng15, at, mkt
 
-WS = WeatherSettings(momo=True)  # momentum is off by default; its tests switch it on
+WS = WeatherSettings(momo=True, scalp=True)  # momentum is off by default; its tests switch it on
 
 
 def plan() -> Plan:
@@ -24,7 +24,7 @@ def plan() -> Plan:
 
 def test_defaults_are_the_owner_numbers() -> None:
     d = WeatherSettings()
-    assert d.scalp and not d.momo and d.pullback and not d.fifteen_late and not d.fifteen_dip
+    assert not d.scalp and not d.momo and d.pullback and not d.fifteen_late and not d.fifteen_dip
     assert d.scalp_markets == ["BTC"]
     assert (WS.scalp_min_price, WS.scalp_take_profit, WS.scalp_bail) == (15, 8, 15)
     assert WS.momo_slow_seconds == 60 and WS.setup_markets == ["BTC", "ETH"]
@@ -113,7 +113,7 @@ def test_momentum_entry_and_exits() -> None:
 
 def test_engine_scalps_twice_in_one_market(tmp_path: Path) -> None:
     eng = _eng15(tmp_path)
-    eng.ws = WeatherSettings()  # the new defaults: setups on, old methods off
+    eng.ws = WeatherSettings(scalp=True)  # setups on (scalp is off by default), old methods off
     seq = [50, 70, 50, 72, 48, 70]
 
     def run(minute: float, yb: int, ya: int) -> None:
