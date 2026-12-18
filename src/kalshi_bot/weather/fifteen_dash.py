@@ -387,7 +387,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             f" at {engine.ws.scalp_max_price}¢ or less, sell +{engine.ws.scalp_take_profit}¢, "
             f"bail {engine.ws.scalp_bail}¢ below",
             "Trend dip": ("" if engine.ws.pullback else "SWITCHED OFF · ")
-            + f"chart trending (above/below VWAP, 30-min trend {engine.ws.chart_trend_moves:g}+ "
+            + f"chart trending (above/below VWAP, 30-min trend {engine.ws.pullback_min_trend:g}+ "
             f"moves): ${engine.ws.pullback_stake_cents / 100:,.0f} on the trend's side at "
             f"{engine.ws.pullback_min_price}-{engine.ws.pullback_max_price}¢, sell "
             f"+{engine.ws.pullback_take_profit}¢, bail {engine.ws.pullback_bail}¢ below or if the "

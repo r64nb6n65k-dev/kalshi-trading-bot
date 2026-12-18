@@ -170,7 +170,18 @@ class WeatherSettings(BaseModel):
     pullback_min_price: int = Field(default=55, ge=1, le=99)
     pullback_max_price: int = Field(default=75, ge=1, le=99)
     pullback_take_profit: int = Field(default=10, ge=1)
-    pullback_bail: int = Field(default=20, ge=1)
+    pullback_bail: int = Field(
+        default=30,
+        ge=1,
+        description="Dec 16-18 first dips (42): bail 20c +$444, 30c +$877 after fees; 28-35c "
+        "all beat 20c, positive in every session.",
+    )
+    pullback_min_trend: float = Field(
+        default=1.3,
+        ge=0,
+        description="Only dip-buy when the 30-min trend is this strong. 1.0-1.2: -$660, lost in "
+        "all 3 sessions; 1.3+: +$1,537, won in all 3 (with the 30c bail, after fees).",
+    )
     pullback_stake_cents: int = Field(default=50_000, gt=0)
     pullback_max_per_market: int = Field(
         default=1,
