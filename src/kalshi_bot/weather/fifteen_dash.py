@@ -76,26 +76,40 @@ def _clock(dt: datetime | None) -> str:
 def build_trades(
     rows: list[dict[str, Any]], open_tickers: set[str], fee_rate: float
 ) -> list[dict[str, Any]]:
-    """One entry per 15-minute market traded, newest first."""
-    by: dict[str, dict[str, Any]] = {}
+    """One entry per trade (a buy and the sells that close it), newest first.
+
+    A market can hold several trades (a scalp, then a trend dip...). Each one is
+    its own entry under the setup that made it, so a setup's totals only hold
+    its own trades.
+    """
+    entries: list[dict[str, Any]] = []
+    cur: dict[str, dict[str, Any]] = {}
+
+    def fresh(ticker: str, when: Any) -> dict[str, Any]:
+        e = {
+            "ticker": ticker, "name": market_name(ticker), "ends": _clock(window_end(ticker)),
+            "method": "", "side": "", "bought": 0, "cost": 0, "sold": 0, "sold_cents": 0,
+            "fees": 0, "gross": 0, "exits": [], "settled": None, "t": when,
+            "if_held": None, "path": [], "lowest": None, "lowest_secs_left": None,
+            "entry_moves": None, "entry_pct": None,
+        }  # fmt: skip
+        entries.append(e)
+        cur[ticker] = e
+        return e
+
     for r in sorted(rows, key=lambda r: str(r.get("t", ""))):
         ticker = str(r.get("ticker", ""))
         if not is_fifteen(ticker):
             continue
-        t = by.setdefault(ticker, {
-            "ticker": ticker, "name": market_name(ticker), "ends": _clock(window_end(ticker)),
-            "method": "", "side": "", "bought": 0, "cost": 0, "sold": 0, "sold_cents": 0,
-            "fees": 0, "gross": 0, "exits": [], "settled": None, "t": r.get("t"),
-            "if_held": None, "path": [], "lowest": None, "lowest_secs_left": None,
-            "entry_moves": None, "entry_pct": None,
-        })  # fmt: skip
+        t = cur.get(ticker) or fresh(ticker, r.get("t"))
         if r.get("type") == "order":
             n, price = int(r.get("filled") or 0), int(r.get("fill_price") or 0)
             if n <= 0:
                 continue
-            t["fees"] += fee_cents(price, n, fee_rate)
             reason = str(r.get("reason", ""))
             if r.get("action") == "buy":
+                if t["bought"] and (t["sold"] >= t["bought"] or t["settled"] is not None):
+                    t = fresh(ticker, r.get("t"))  # the last trade here is closed: a new one
                 t["method"] = (
                     "Scalp" if reason.startswith("scalp")
                     else "Momentum" if reason.startswith("momentum")
@@ -113,6 +127,7 @@ def build_trades(
                 t["sold_cents"] += n * price
                 kind = reason.split(":")[0].split(",")[0]
                 t["exits"].append(f"{n} @ {price}¢ ({kind})")
+            t["fees"] += fee_cents(price, n, fee_rate)
         elif r.get("type") == "path":
             t["path"] = r.get("path") or []
             t["lowest"] = r.get("lowest")
@@ -130,13 +145,14 @@ def build_trades(
             if r.get("result") in ("yes", "no"):
                 t["settled"] = r.get("result")
     out: list[dict[str, Any]] = []
-    for t in by.values():
+    for t in entries:
         if not t["bought"]:
             continue
         t["paid"] = round(t["cost"] / t["bought"])
         t["sold_avg"] = round(t["sold_cents"] / t["sold"]) if t["sold"] else None
         held = t["bought"] - t["sold"]
-        if t["ticker"] in open_tickers:
+        latest = cur.get(t["ticker"]) is t
+        if latest and t["ticker"] in open_tickers and t["settled"] is None and held > 0:
             t["status"] = "open"
             t["result"] = "Open" if not t["sold"] else f"Open ({held} left)"
             t["pnl"] = None
