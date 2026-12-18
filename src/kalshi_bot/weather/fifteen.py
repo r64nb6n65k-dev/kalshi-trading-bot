@@ -80,6 +80,7 @@ class Plan:
     kal_hist: list[tuple[int, float]] = field(default_factory=list)  # (secs left, YES mid)
     momo: dict[str, Any] | None = None  # momentum of the real price right now
     trades: int = 0  # trades opened in this market
+    pullbacks: int = 0  # trend dip-buys opened in this market
     chart: dict[str, Any] | None = None  # chart mood right now (chart.py)
 
 

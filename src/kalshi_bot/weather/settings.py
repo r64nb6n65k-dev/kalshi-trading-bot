@@ -172,6 +172,12 @@ class WeatherSettings(BaseModel):
     pullback_take_profit: int = Field(default=10, ge=1)
     pullback_bail: int = Field(default=20, ge=1)
     pullback_stake_cents: int = Field(default=50_000, gt=0)
+    pullback_max_per_market: int = Field(
+        default=1,
+        ge=0,
+        description="Trend dip-buys per market. Dec 17: the first in a market went 26 of 34, "
+        "+$1,824; re-buys in the same market 17 of 33, -$1,231.",
+    )
     setup_no_entry_seconds: float = Field(default=60.0, ge=0)
     setup_exit_seconds: float = Field(default=15.0, ge=0, description="Close out before the end.")
     scalp: bool = Field(default=True)
