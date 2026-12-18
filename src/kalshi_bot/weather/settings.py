@@ -180,7 +180,11 @@ class WeatherSettings(BaseModel):
     )
     setup_no_entry_seconds: float = Field(default=60.0, ge=0)
     setup_exit_seconds: float = Field(default=15.0, ge=0, description="Close out before the end.")
-    scalp: bool = Field(default=True)
+    scalp: bool = Field(
+        default=False,
+        description="Off: after Kalshi fees (~$10 a trade) Bitcoin scalps made +$63 over 31 "
+        "trades on Dec 16-17, and -$111 on Dec 17 alone.",
+    )
     scalp_window_seconds: float = Field(default=180.0, gt=0)
     scalp_swing: int = Field(default=15, ge=1)
     scalp_min_swings: int = Field(default=3, ge=1)
