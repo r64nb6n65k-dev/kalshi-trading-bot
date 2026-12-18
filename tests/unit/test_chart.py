@@ -144,12 +144,13 @@ def test_trend_dip_entry_and_exits() -> None:
     q.chart = chart("down", -1.4)
     sell_side = decide_setups(q, mkt(30, 35), at(5.5), WS)  # NO ask 70
     assert sell_side is not None and sell_side.side is Side.NO and sell_side.price == 70
-    # Holding YES from 62: +10 takes it, -20 bails, trend turning gets out.
+    # Holding YES from 62: +10 takes it, -30 bails, trend turning gets out.
     p.leg, p.side, p.entry, p.bought, p.count = "pullback", Side.YES, 62, 806, 806
     assert decide_setups(p, mkt(66, 68), at(6), WS) is None
     tp = decide_setups(p, mkt(72, 74), at(6), WS)
     assert tp is not None and not tp.buy and tp.price == 72
-    bail = decide_setups(p, mkt(42, 44), at(6), WS)
+    assert decide_setups(p, mkt(42, 44), at(6), WS) is None  # -20c: holds (bail is 30c)
+    bail = decide_setups(p, mkt(32, 34), at(6), WS)
     assert bail is not None and "bail" in bail.reason
     p.chart = chart("chop", -0.2)
     out = decide_setups(p, mkt(64, 66), at(6), WS)
@@ -184,3 +185,11 @@ def test_one_trend_dip_per_market() -> None:
     assert decide_setups(p, mkt(60, 62), at(6.5), WS) is None
     more = WS.model_copy(update={"pullback_max_per_market": 2})
     assert decide_setups(p, mkt(60, 62), at(6.5), more) is not None
+
+
+def test_trend_dip_needs_a_strong_trend() -> None:
+    p = plan()
+    p.chart = chart("up", 1.2, "above VWAP and climbing")
+    assert decide_setups(p, mkt(60, 62), at(5.5), WS) is None  # 1.2: too weak
+    p.chart = chart("up", 1.3, "above VWAP and climbing")
+    assert decide_setups(p, mkt(60, 62), at(5.5), WS) is not None
