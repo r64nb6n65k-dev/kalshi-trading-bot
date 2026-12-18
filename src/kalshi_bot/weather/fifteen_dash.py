@@ -375,7 +375,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             f"moves): ${engine.ws.pullback_stake_cents / 100:,.0f} on the trend's side at "
             f"{engine.ws.pullback_min_price}-{engine.ws.pullback_max_price}¢, sell "
             f"+{engine.ws.pullback_take_profit}¢, bail {engine.ws.pullback_bail}¢ below or if the "
-            f"trend turns",
+            f"trend turns · {engine.ws.pullback_max_per_market} per market",
             "Momentum": ("" if engine.ws.momo else "SWITCHED OFF · ")
             + f"running hard ({engine.ws.momo_min_moves:g}+ moves in a minute, "
             f"{engine.ws.momo_min_same_way:.0%} ticks same way, volume "

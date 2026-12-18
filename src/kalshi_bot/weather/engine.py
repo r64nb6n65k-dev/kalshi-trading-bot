@@ -1546,6 +1546,8 @@ class WeatherEngine:
             )
             plan.leg = move.leg or ("dip" if move.price <= self.ws.fifteen_dip_price else "late")
             plan.trades += 1
+            if plan.leg == "pullback":
+                plan.pullbacks += 1
             plan.path = []
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled

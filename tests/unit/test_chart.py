@@ -174,3 +174,13 @@ def test_wick_blocks_new_trades_and_momentum_respects_the_trend() -> None:
     p.chart = chart("chop", 0.4)
     buy = decide_setups(p, mkt(10, 12), at(5.5), WS)
     assert buy is not None and buy.leg == "momo" and buy.side is Side.NO
+
+
+def test_one_trend_dip_per_market() -> None:
+    p = plan()
+    p.chart = chart("up", 1.4, "above VWAP and climbing")
+    assert decide_setups(p, mkt(60, 62), at(5.5), WS) is not None
+    p.pullbacks = 1  # already took this market's trend dip
+    assert decide_setups(p, mkt(60, 62), at(6.5), WS) is None
+    more = WS.model_copy(update={"pullback_max_per_market": 2})
+    assert decide_setups(p, mkt(60, 62), at(6.5), more) is not None
