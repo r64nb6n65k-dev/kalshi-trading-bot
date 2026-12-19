@@ -227,17 +227,19 @@ def test_skip_reasons_say_which_rule_held_the_bot_back() -> None:
 ETH = "KXETH15M-26DEC161015-15"
 
 
-def test_coins_bitcoin_underdog_ethereum_trend_dip() -> None:
+def test_coins_trend_dip_on_both_underdog_on_bitcoin() -> None:
     d = WeatherSettings()
-    assert d.underdog_markets == ["BTC"] and d.pullback_markets == ["ETH"]
-    btc = plan()
-    btc.chart = chart("up", 1.6, "above VWAP and climbing")
-    assert decide_setups(btc, mkt(60, 62), OPEN + timedelta(seconds=30), d) is None  # no dip on BTC
+    assert d.underdog_markets == ["BTC"] and d.pullback_markets == ["BTC", "ETH"]
+    for ticker in (plan().ticker, ETH):
+        p = plan()
+        p.ticker = ticker
+        p.chart = chart("up", 1.6, "above VWAP and climbing")
+        buy = decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=30), d)
+        assert buy is not None and buy.leg == "pullback"
     eth = plan()
     eth.ticker = ETH
-    eth.chart = chart("up", 1.6, "above VWAP and climbing")
-    buy = decide_setups(eth, mkt(60, 62), OPEN + timedelta(seconds=30), d)
-    assert buy is not None and buy.leg == "pullback"
+    eth.chart = chart("down", -1.6, "below VWAP and falling")
+    assert decide_setups(eth, mkt(65, 66), at(6), d) is None  # no underdog on Ethereum
 
 
 def test_underdog_buys_the_cheap_trend_side_and_exits() -> None:

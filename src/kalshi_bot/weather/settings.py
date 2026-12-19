@@ -182,9 +182,9 @@ class WeatherSettings(BaseModel):
     )
     pullback: bool = Field(default=True, description="Trend dip-buy setup.")
     pullback_markets: list[str] = Field(
-        default=["ETH"],
-        description="Coins the trend dip trades (owner, Dec 18: Ethereum only; Bitcoin runs the "
-        "underdog setup). Empty = every setup coin.",
+        default=["BTC", "ETH"],
+        description="Coins the trend dip trades (owner, Dec 18: both; the underdog is BTC "
+        "only). Empty = every setup coin.",
     )
     pullback_min_price: int = Field(default=55, ge=1, le=99)
     pullback_max_price: int = Field(default=75, ge=1, le=99)
