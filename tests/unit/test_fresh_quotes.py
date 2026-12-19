@@ -159,3 +159,18 @@ def test_take_profit_move_is_left_to_the_resting_order(tmp_path: Path) -> None:
     sent = len(eng.client.sent)
     _go(eng, plan, Move(False, Side.YES, 79, plan.count, "trend dip: took +11c", leg="pullback"))
     assert len(eng.client.sent) == sent  # no extra sell: the resting one handles it
+
+
+def test_dipwatch_logs_buys_and_skips(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[78, 500]], "no": [[20, 500]]})  # ask 80: dip gone
+    plan.chart = {"mood": "up", "trend": 1.5, "price": 100.0, "vwap": 99.0, "band": 0.5}
+    plan.kind = "greater"
+    mv = Move(True, Side.YES, 68, 147, "trend dip: YES pulled back to 68c", leg="pullback")
+    _go(eng, plan, mv)
+    _go(eng, plan, mv)  # the same skip twice is logged once
+    eng.client.book = {"yes": [[60, 500]], "no": [[34, 500]]}
+    _go(eng, plan, mv)
+    rows = list(eng.datalog.rows("dipwatch"))
+    assert [r["event"] for r in rows] == ["skip", "buy"]
+    assert "dip gone" in rows[0]["why"] and rows[0]["ask"] == 80
+    assert rows[1]["side"] == "up" and rows[1]["trend30"] == 1.5 and rows[1]["vs_vwap_bands"] == 2.0

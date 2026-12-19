@@ -231,6 +231,24 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                                 f"trend dip: {side.value.upper()} pulled back to {ask}c, "
                                 f"chart {mood} ({chart['why']})",
                                 leg="pullback")  # fmt: skip
+    if ws.pullback and mood in ("up", "down") and plan.count == 0:
+        # A dip is on screen but a rule held the bot back: say which (logged).
+        for side in (Side.YES, Side.NO):
+            if side_is_up(plan.kind, side.value) != (mood == "up"):
+                continue
+            ask = quotes(m, side)[0]
+            if not ask or not ws.pullback_min_price <= ask <= ws.pullback_max_price:
+                continue
+            age = (now - plan.open_time).total_seconds()
+            if plan.pullbacks >= ws.pullback_max_per_market:
+                plan.skip = "already took this market's dip"
+            elif not strong:
+                plan.skip = f"trend only {abs(trend or 0):.1f} (needs {ws.pullback_min_trend:g})"
+            elif not early:
+                plan.skip = (f"{age / 60:.1f} min into the market (dips only in the first "
+                             f"{ws.pullback_max_entry_seconds / 60:g})")  # fmt: skip
+            if plan.skip:
+                plan.skip_side, plan.skip_ask = side, ask
 
     # --- chop scalp -------------------------------------------------------
     scalp_here = not ws.scalp_markets or series in ws.scalp_markets
