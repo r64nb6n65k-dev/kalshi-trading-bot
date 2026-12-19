@@ -216,7 +216,8 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
     # --- trend dip-buy ----------------------------------------------------
     mood = chart.get("mood") if chart else None
     strong = trend is not None and abs(trend) >= ws.pullback_min_trend
-    if (ws.pullback and mood in ("up", "down") and strong
+    early = (now - plan.open_time).total_seconds() <= ws.pullback_max_entry_seconds
+    if (ws.pullback and mood in ("up", "down") and strong and early
             and plan.pullbacks < ws.pullback_max_per_market):  # fmt: skip
         for side in (Side.YES, Side.NO):
             up = side_is_up(plan.kind, side.value)

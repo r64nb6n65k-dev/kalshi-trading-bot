@@ -11,10 +11,10 @@ from kalshi_bot.strategies.base import UnderlyingTick
 from kalshi_bot.weather.chart import Bar, ChartHistory, backfill_coinbase, read, vwap
 from kalshi_bot.weather.settings import WeatherSettings
 from kalshi_bot.weather.setups import decide_setups
-from tests.unit.test_fifteen import CLOSE, at, mkt
+from tests.unit.test_fifteen import CLOSE, OPEN, at, mkt
 from tests.unit.test_setups import plan
 
-WS = WeatherSettings(momo=True, scalp=True)
+WS = WeatherSettings(momo=True, scalp=True, pullback_max_entry_seconds=900)  # any time
 DAY = 29_000_000 - 29_000_000 % 1440  # a UTC midnight, in unix minutes
 
 
@@ -193,3 +193,11 @@ def test_trend_dip_needs_a_strong_trend() -> None:
     assert decide_setups(p, mkt(60, 62), at(5.5), WS) is None  # 1.2: too weak
     p.chart = chart("up", 1.3, "above VWAP and climbing")
     assert decide_setups(p, mkt(60, 62), at(5.5), WS) is not None
+
+
+def test_trend_dip_only_in_the_first_two_minutes() -> None:
+    first = WeatherSettings()  # default: 120 s
+    p = plan()
+    p.chart = chart("up", 1.5, "above VWAP and climbing")
+    assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=90), first) is not None
+    assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=150), first) is None

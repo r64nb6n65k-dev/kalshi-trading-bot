@@ -17,7 +17,7 @@ import json
 import time
 import traceback
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -177,6 +177,11 @@ def snapshot_dict(s: EventSnapshot, fee_rate: float) -> dict[str, Any]:
         "brackets": rows,
         "decisions": [d.reason for d in s.decisions],
     }
+
+
+def _is_take(move: Move) -> bool:
+    """A take-profit exit (as opposed to a bail or an end-of-market exit)."""
+    return any(w in move.reason for w in ("took", "take it"))
 
 
 class WeatherEngine:
@@ -1373,6 +1378,9 @@ class WeatherEngine:
                         plan.leg = ("scalp" if plan.entry < 50 else
                                     "pullback" if plan.entry < 80 else "momo")  # fmt: skip
                         plan.trades = 1
+                        plan.pullbacks = 1 if plan.leg == "pullback" else 0
+                    if self.mode == "live" and self.ws.resting_take_profit:
+                        await self._adopt_take_profit(plan, m)
                 self.fifteen_plans[m.ticker] = plan
             status["markets"] += 1
             if asset is not None and asset not in CRYPTO and in_futures_break(close):
@@ -1404,6 +1412,8 @@ class WeatherEngine:
                 plan.kal_hist = plan.kal_hist[-400:]
             fresh = bool(ticks) and (now - ticks[-1].timestamp).total_seconds() <= 30
             plan.momo = momentum(ticks, now, vol_per_sqrt_second(ticks, now)) if fresh else None
+            if self.mode == "live" and plan.tp_order_id:
+                self._sync_take_profit(plan, m, positions.get(m.ticker, 0))
             if plan.leg in ("dip", "late"):
                 move = decide(plan, m, now, self.ws)
             else:
@@ -1552,14 +1562,25 @@ class WeatherEngine:
         if not bid:
             plan.note = "no buyers in the book right now"
             return None
-        urgent = not any(w in move.reason for w in ("took", "take it"))
-        limit = max(1, bid - self.ws.order_bail_slip) if urgent else bid
+        if _is_take(move) and self.ws.resting_take_profit and plan.leg == "pullback":
+            target = min(99, plan.entry + self.ws.pullback_take_profit)
+            if bid < target:
+                return None
+            return target, move.count, target  # what a resting order at the target gets
+        limit = max(1, bid - self.ws.order_bail_slip) if not _is_take(move) else bid
         return limit, move.count, bid
 
     async def _fifteen_order(
         self, plan: Plan, m: Market, move: Move, positions: dict[str, int]
     ) -> None:
         action = Action.BUY if move.buy else Action.SELL
+        if not move.buy and self.mode == "live" and plan.tp_order_id:
+            if _is_take(move):
+                return  # the resting order on Kalshi takes the profit
+            held = await self._cancel_take_profit(plan, m)
+            if held <= 0:
+                return
+            move = replace(move, count=min(move.count, held))
         fresh = await self._fresh_order(plan, m, move)
         if fresh is None:
             return
@@ -1597,28 +1618,119 @@ class WeatherEngine:
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
             plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
+            if self.mode == "live" and self.ws.resting_take_profit and plan.leg == "pullback":
+                await self._place_take_profit(plan, m)
         else:
-            plan.count -= filled
-            # Selling closes the trade without a settlement: log its result
-            # like one so the results table and CSV count it.
-            self.datalog.write("settle", ticker=m.ticker, result="sold",
-                               pnl=(price - plan.entry) * filled)  # fmt: skip
-            w = self.fifteen_watch.setdefault(m.ticker, {
-                "ticker": m.ticker, "side": move.side.value, "paid": plan.entry,
-                "close": plan.close_time.isoformat(), "sold": 0, "sold_cents": 0,
-                "exit": move.reason.split(":")[0].split(",")[0].strip(),
-            })  # fmt: skip
-            w["sold"] += filled
-            w["sold_cents"] += filled * price
-            self._save_watch()
-            if plan.count <= 0:
-                self._log_path(plan, None)
-                if plan.leg in ("scalp", "momo", "pullback"):
-                    # Setups can trade the same market again (up to setup_max_trades).
-                    plan.count, plan.leg, plan.side, plan.entry, plan.bought = 0, None, None, 0, 0
-                    plan.done = plan.trades >= self.ws.setup_max_trades
-                else:
-                    plan.count, plan.done = 0, True
+            self._book_sell(plan, m, move.side, filled, price, move.reason)
+
+    def _book_sell(self, plan: Plan, m: Market, side: Side, filled: int, price: int,
+                   reason: str) -> None:  # fmt: skip
+        """Bookkeeping after contracts are sold (an IOC sell or the resting order)."""
+        plan.count -= filled
+        # Selling closes the trade without a settlement: log its result
+        # like one so the results table and CSV count it.
+        self.datalog.write("settle", ticker=m.ticker, result="sold",
+                           pnl=(price - plan.entry) * filled)  # fmt: skip
+        w = self.fifteen_watch.setdefault(m.ticker, {
+            "ticker": m.ticker, "side": side.value, "paid": plan.entry,
+            "close": plan.close_time.isoformat(), "sold": 0, "sold_cents": 0,
+            "exit": reason.split(":")[0].split(",")[0].strip(),
+        })  # fmt: skip
+        w["sold"] += filled
+        w["sold_cents"] += filled * price
+        self._save_watch()
+        if plan.count <= 0:
+            self._log_path(plan, None)
+            if plan.leg in ("scalp", "momo", "pullback"):
+                # Setups can trade the same market again (up to setup_max_trades).
+                plan.count, plan.leg, plan.side, plan.entry, plan.bought = 0, None, None, 0, 0
+                plan.done = plan.trades >= self.ws.setup_max_trades
+            else:
+                plan.count, plan.done = 0, True
+            plan.tp_order_id, plan.tp_price = None, 0
+
+    # --- live: resting take-profit order -----------------------------------
+    async def _place_take_profit(self, plan: Plan, m: Market) -> None:
+        """Rest a sell at entry + take profit, so it fills the moment a buyer shows."""
+        if plan.side is None or plan.count <= 0:
+            return
+        price = min(99, plan.entry + self.ws.pullback_take_profit)
+        order = OrderRequest(
+            ticker=m.ticker, action=Action.SELL, side=plan.side, count=plan.count,
+            type=OrderType.LIMIT,
+            yes_price=price if plan.side is Side.YES else None,
+            no_price=price if plan.side is Side.NO else None,
+            time_in_force=TimeInForce.GOOD_TILL_CANCELED,
+            exchange_index=m.exchange_index,
+        )  # fmt: skip
+        try:
+            resp = await self.client.create_order(order)
+        except Exception:
+            logger.exception("Take-profit order failed: %s", order)
+            self.datalog.write("order_error", ticker=m.ticker, reason="take-profit order")
+            return
+        plan.tp_order_id, plan.tp_price = resp.order_id, price
+        plan.note = f"trend dip: take-profit order resting at {price}c"
+        logger.warning("LIVE take-profit order resting: sell %s x%d @%dc", plan.side.value,
+                       plan.count, price)  # fmt: skip
+        if resp.fill_count:  # a buyer was already there
+            self._take_profit_filled(plan, m, resp.fill_count)
+
+    def _take_profit_filled(self, plan: Plan, m: Market, n: int) -> None:
+        n = min(n, plan.count)
+        if n <= 0 or plan.side is None:
+            return
+        price = plan.tp_price
+        reason = (f"trend dip: take-profit order filled at {price}c "
+                  f"(paid {plan.entry}c, +{price - plan.entry}c)")  # fmt: skip
+        logger.warning("LIVE exit sell %s x%d @%dc (resting order) | %s", plan.side.value, n,
+                       price, reason)  # fmt: skip
+        self.datalog.write(
+            "order", mode=self.mode, kind="exit", event=m.event_ticker or m.ticker,
+            ticker=m.ticker, action="sell", side=plan.side.value, count=n, limit=price,
+            filled=n, fill_price=price, p_model=None, p_used=None, edge=None, reason=reason,
+        )  # fmt: skip
+        self._book_sell(plan, m, plan.side, n, price, reason)
+
+    def _sync_take_profit(self, plan: Plan, m: Market, signed_held: int) -> None:
+        """Kalshi's position shrinking means the resting order sold some."""
+        held = abs(signed_held)
+        if held < plan.count:
+            self._take_profit_filled(plan, m, plan.count - held)
+
+    async def _cancel_take_profit(self, plan: Plan, m: Market) -> int:
+        """Cancel the resting order before a bail; returns contracts still held."""
+        order_id = plan.tp_order_id
+        if order_id:
+            try:
+                await self.client.cancel_order(order_id)
+            except Exception as exc:  # noqa: BLE001 - it may have just filled
+                logger.warning("Cancel take-profit %s failed: %s", order_id, exc)
+        try:
+            live = await self.client.get_positions(ticker=m.ticker)
+            held = next((p.position for p in live if p.ticker == m.ticker), 0)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Position check after cancel failed: %s", exc)
+            held = plan.count
+        self._sync_take_profit(plan, m, held)
+        plan.tp_order_id = None
+        return plan.count
+
+    async def _adopt_take_profit(self, plan: Plan, m: Market) -> None:
+        """After a restart, keep using a take-profit order that is still resting."""
+        try:
+            orders = await self.client.get_orders(ticker=m.ticker, status="resting")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Resting order lookup failed: %s", exc)
+            return
+        for o in orders:
+            if o.action is Action.SELL and o.side is plan.side:
+                plan.tp_order_id = o.order_id
+                plan.tp_price = (o.yes_price if plan.side is Side.YES else o.no_price) or 0
+                if plan.tp_price:
+                    return
+        if plan.leg == "pullback" and plan.count > 0:
+            await self._place_take_profit(plan, m)
 
     async def _settle_fifteen(self, now: datetime) -> None:
         """Paper: settle 15-minute bets as soon as Kalshi posts the result

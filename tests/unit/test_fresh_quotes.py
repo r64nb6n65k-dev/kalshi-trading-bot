@@ -22,7 +22,8 @@ def test_book_quotes_both_formats() -> None:
 
 
 class Resp:
-    def __init__(self, n: int, price: int) -> None:
+    def __init__(self, n: int, price: int, order_id: str = "o1") -> None:
+        self.order_id = order_id
         self.fill_count = n
         self.outcome_fill_price = price
 
@@ -35,6 +36,8 @@ class LiveFake:
     def __init__(self, book: dict[str, Any]) -> None:
         self.book = book
         self.sent: list[Any] = []
+        self.canceled: list[str] = []
+        self.positions: list[Any] = []
 
     async def get_orderbook(self, ticker: str, depth: int | None = None) -> dict[str, Any]:
         return self.book
@@ -42,7 +45,14 @@ class LiveFake:
     async def create_order(self, order: Any) -> Resp:
         self.sent.append(order)
         price = order.yes_price if order.yes_price is not None else order.no_price
-        return Resp(order.count, price)
+        resting = order.time_in_force.value == "good_till_canceled"
+        return Resp(0 if resting else order.count, price, f"o{len(self.sent)}")
+
+    async def cancel_order(self, order_id: str) -> Any:
+        self.canceled.append(order_id)
+
+    async def get_positions(self, **params: Any) -> list[Any]:
+        return list(self.positions)
 
 
 def _setup(tmp_path: Path, book: dict[str, Any], mode: str = "live"):  # type: ignore[no-untyped-def]
@@ -63,6 +73,9 @@ def test_buy_uses_the_fresh_ask_with_two_cents_room(tmp_path: Path) -> None:
     o = eng.client.sent[0]
     assert o.yes_price == 68 and o.count == (68 * 147) // 68  # 66 + 2c room
     assert plan.entry == 68 and plan.count == o.count  # live: Kalshi's fill price
+    tp = eng.client.sent[1]  # and a take-profit sell rests on Kalshi at +10c
+    assert tp.action.value == "sell" and tp.yes_price == 78 and tp.count == o.count
+    assert tp.time_in_force.value == "good_till_canceled" and plan.tp_order_id == "o2"
 
 
 def test_buy_skipped_when_the_dip_is_gone(tmp_path: Path) -> None:
@@ -90,7 +103,7 @@ def test_bail_sells_with_five_cents_room_take_profit_at_the_bid(tmp_path: Path) 
     eng, plan = _setup(tmp_path, {"yes": [[71, 500]], "no": [[27, 500]]})  # bid 71
     _holding(plan)
     _go(eng, plan, Move(False, Side.YES, 70, 160, "trend dip: took +10c (paid 60c)", leg="pullback"))
-    assert eng.client.sent[-1].yes_price == 71
+    assert eng.client.sent[-1].yes_price == 70  # the target (Kalshi fills at the 71c bid)
 
 
 def test_paper_fills_at_the_book_price(tmp_path: Path) -> None:
@@ -103,3 +116,46 @@ def test_no_book_falls_back_to_the_list_price(tmp_path: Path) -> None:
     eng, plan = _setup(tmp_path, {})
     _go(eng, plan, Move(True, Side.YES, 66, 151, "trend dip: YES pulled back to 66c", leg="pullback"))
     assert eng.client.sent[0].yes_price == 66 and eng.client.sent[0].count == 151
+
+
+class Pos:
+    def __init__(self, ticker: str, position: int) -> None:
+        self.ticker, self.position = ticker, position
+
+
+def test_resting_take_profit_fill_is_booked(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[60, 500]], "no": [[34, 500]]})
+    _go(eng, plan, Move(True, Side.YES, 68, 147, "trend dip: YES pulled back", leg="pullback"))
+    n = plan.count
+    eng._sync_take_profit(plan, mkt(60, 62), n)  # Kalshi still holds all: nothing sold
+    assert plan.count == n
+    eng._sync_take_profit(plan, mkt(60, 62), 40)  # the resting order sold n - 40
+    assert plan.count == 40
+    eng._sync_take_profit(plan, mkt(60, 62), 0)  # and the rest
+    assert plan.count == 0 and plan.tp_order_id is None
+    settles = list(eng.datalog.rows("settle"))
+    assert sum(int(r["pnl"]) for r in settles) == 10 * n  # +10c on every contract
+    sells = [r for r in eng.datalog.rows("order") if r.get("action") == "sell"]
+    assert sum(int(r["filled"]) for r in sells) == n
+    assert all(int(r["fill_price"]) == 78 for r in sells)
+
+
+def test_bail_cancels_the_resting_order_first(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[60, 500]], "no": [[34, 500]]})
+    _go(eng, plan, Move(True, Side.YES, 68, 147, "trend dip: YES pulled back", leg="pullback"))
+    n = plan.count
+    eng.client.positions = [Pos(TICKER, n - 20)]  # 20 sold at the target just before
+    eng.client.book = {"yes": [[37, 500]], "no": [[61, 500]]}
+    _go(eng, plan, Move(False, Side.YES, 38, n, "trend dip: bail at 38c (paid 68c)", leg="pullback"))
+    assert eng.client.canceled == ["o2"]
+    bail = eng.client.sent[-1]
+    assert bail.action.value == "sell" and bail.count == n - 20 and bail.yes_price == 32
+    assert plan.count == 0
+
+
+def test_take_profit_move_is_left_to_the_resting_order(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[60, 500]], "no": [[34, 500]]})
+    _go(eng, plan, Move(True, Side.YES, 68, 147, "trend dip: YES pulled back", leg="pullback"))
+    sent = len(eng.client.sent)
+    _go(eng, plan, Move(False, Side.YES, 79, plan.count, "trend dip: took +11c", leg="pullback"))
+    assert len(eng.client.sent) == sent  # no extra sell: the resting one handles it

@@ -197,6 +197,18 @@ class WeatherSettings(BaseModel):
         "all 3 sessions; 1.3+: +$1,537, won in all 3 (with the 30c bail, after fees).",
     )
     pullback_stake_cents: int = Field(default=50_000, gt=0)
+    pullback_max_entry_seconds: float = Field(
+        default=120.0,
+        ge=0,
+        description="Only dip-buy in the first 2 minutes of a market. Dec 16-18 trend 1.3+ dips: "
+        "first 2 min 22 of 24 won +$321 (at $100, after fees), later 4 of 6 -$79.",
+    )
+    resting_take_profit: bool = Field(
+        default=True,
+        description="Live: as soon as a trend dip buy fills, rest a sell order at entry + take "
+        "profit on Kalshi so it fills the moment a buyer shows up (Dec 18: BTC 3:45 PM missed "
+        "5 take-profit sells at 70-72c, then bailed at 30c).",
+    )
     pullback_max_per_market: int = Field(
         default=1,
         ge=0,
