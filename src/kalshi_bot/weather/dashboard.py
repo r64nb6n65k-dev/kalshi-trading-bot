@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 from kalshi_bot.telemetry.logging import get_logger
 from kalshi_bot.weather.fees import fee_cents
+from kalshi_bot.weather.lagwatch import LAG_COLS
 from kalshi_bot.weather.fifteen_dash import PAGE, build_fifteen_data
 from kalshi_bot.weather.prices import CRYPTO, INDEXES, asset_for
 from kalshi_bot.weather.separation import checkpoint_rows
@@ -448,6 +449,9 @@ class _Handler(BaseHTTPRequestHandler):
                 for r in rows:
                     r["path"] = " ".join(f"{s}s:{b}" for s, b in r.get("path") or [])
                 return self._send(to_csv(rows, PATH_COLS), "text/csv", "price_paths.csv")
+            if path == "/download/lagwatch.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"lagwatch"}, max_files=10_000)
+                return self._send(to_csv(rows, LAG_COLS), "text/csv", "lagwatch.csv")
             if path == "/download/dipwatch.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"dipwatch"}, max_files=10_000)
                 return self._send(to_csv(rows, DIPWATCH_COLS), "text/csv", "dipwatch.csv")
