@@ -480,7 +480,8 @@ details.old>summary{color:var(--dim);font-size:13px;cursor:pointer;padding:8px 0
 <h2>Downloads</h2>
 <div class=sub><a href="/download/trades.csv">trades.csv</a> ·
 <a href="/download/settlements.csv">settlements.csv</a> ·
-<a href="/download/recording.jsonl">full recording</a></div>
+<a href="/download/recording.jsonl">full recording</a> ·
+<a href="/download/dipwatch.csv">dipwatch.csv</a> (what the bot saw at every trend dip buy and skip)</div>
 <details class=old><summary>Old research (stop loss, separation, trend and comeback tests) ▸</summary>
 <h2>Did selling early help?</h2>
 <div class=sub>For every trade sold before the end, the bot checks how the market finished.</div>

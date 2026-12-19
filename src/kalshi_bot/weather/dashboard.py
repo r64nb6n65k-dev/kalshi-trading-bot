@@ -407,6 +407,13 @@ PATH_COLS = [
     "lowest_secs_left", "highest", "entry_moves", "entry_pct", "trend_1h", "with_1h",
     "trend_4h", "with_4h", "path",
 ]  # fmt: skip
+DIPWATCH_COLS = [
+    "t", "event", "coin", "ticker", "why", "secs_in", "side", "ask", "mood", "trend30",
+    "vs_vwap_bands", "spike", "wick_up", "wick_down", "trend_1h_pct", "trend_4h_pct",
+    "coin_60s_moves_with", "same_way", "volume_x", "sep_moves", "sep_pct",
+    "book_ask_size", "book_bid", "book_bid_size",
+]  # fmt: skip
+
 STOPCHECK_COLS = [
     "t", "ticker", "exit", "side", "contracts", "paid", "sold_at", "result",
     "would_have_won", "actual_cents", "if_held_cents", "selling_helped_cents",
@@ -441,6 +448,9 @@ class _Handler(BaseHTTPRequestHandler):
                 for r in rows:
                     r["path"] = " ".join(f"{s}s:{b}" for s, b in r.get("path") or [])
                 return self._send(to_csv(rows, PATH_COLS), "text/csv", "price_paths.csv")
+            if path == "/download/dipwatch.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"dipwatch"}, max_files=10_000)
+                return self._send(to_csv(rows, DIPWATCH_COLS), "text/csv", "dipwatch.csv")
             if path == "/download/stopcheck.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"stopcheck"}, max_files=10_000)
                 return self._send(to_csv(rows, STOPCHECK_COLS), "text/csv", "stopcheck.csv")

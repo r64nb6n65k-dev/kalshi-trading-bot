@@ -82,6 +82,9 @@ class Plan:
     trades: int = 0  # trades opened in this market
     pullbacks: int = 0  # trend dip-buys opened in this market
     tp_order_id: str | None = None  # live: resting take-profit sell on Kalshi
+    skip: str | None = None  # why a trend dip on screen was not bought (this cycle)
+    skip_side: Side | None = None
+    skip_ask: int = 0
     tp_price: int = 0
     chart: dict[str, Any] | None = None  # chart mood right now (chart.py)
 

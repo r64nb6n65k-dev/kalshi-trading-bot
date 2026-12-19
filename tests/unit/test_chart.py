@@ -201,3 +201,23 @@ def test_trend_dip_only_in_the_first_two_minutes() -> None:
     p.chart = chart("up", 1.5, "above VWAP and climbing")
     assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=90), first) is not None
     assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=150), first) is None
+
+
+def test_skip_reasons_say_which_rule_held_the_bot_back() -> None:
+    p = plan()
+    p.chart = chart("up", 1.1, "above VWAP and climbing")
+    assert decide_setups(p, mkt(60, 62), at(1), WeatherSettings()) is None
+    assert p.skip == "trend only 1.1 (needs 1.3)" and p.skip_ask == 62
+    p = plan()
+    p.chart = chart("up", 1.6, "above VWAP and climbing")
+    assert decide_setups(p, mkt(60, 62), at(5), WeatherSettings()) is None
+    assert p.skip is not None and "min into the market" in p.skip
+    p = plan()
+    p.chart = chart("up", 1.6, "above VWAP and climbing")
+    p.pullbacks = 1
+    assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=30), WeatherSettings()) is None
+    assert p.skip == "already took this market's dip"
+    p = plan()
+    p.chart = chart("up", 1.6, "above VWAP and climbing")
+    assert decide_setups(p, mkt(84, 86), at(1), WeatherSettings()) is None
+    assert p.skip is None  # no dip on screen: nothing to explain

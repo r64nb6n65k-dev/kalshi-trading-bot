@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import re
 import time
 import traceback
 from collections.abc import Callable, Sequence
@@ -1414,10 +1415,13 @@ class WeatherEngine:
             plan.momo = momentum(ticks, now, vol_per_sqrt_second(ticks, now)) if fresh else None
             if self.mode == "live" and plan.tp_order_id:
                 self._sync_take_profit(plan, m, positions.get(m.ticker, 0))
+            plan.skip = None
             if plan.leg in ("dip", "late"):
                 move = decide(plan, m, now, self.ws)
             else:
                 move = decide_setups(plan, m, now, self.ws)
+                if plan.skip and plan.skip_side is not None:
+                    self._dipwatch("skip", plan, m, now, plan.skip_side, plan.skip_ask, plan.skip)
                 old_methods = self.ws.fifteen_dip or self.ws.fifteen_late
                 if move is None and plan.leg is None and old_methods:
                     move = decide(plan, m, now, self.ws)
@@ -1552,6 +1556,9 @@ class WeatherEngine:
             )  # fmt: skip
             if not ask or not lo <= ask <= hi:
                 plan.note = f"dip gone: ask now {ask or 'none'}c (saw {move.price}c)"
+                if move.leg == "pullback":
+                    self._dipwatch("skip", plan, m, self.now_fn(), move.side, ask,
+                                   plan.note, book=q)  # fmt: skip
                 return None
             limit = min(ask + self.ws.order_buy_slip, hi)
             stake = move.price * move.count
@@ -1618,6 +1625,9 @@ class WeatherEngine:
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
             plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
+            if plan.leg == "pullback":
+                self._dipwatch("buy", plan, m, self.now_fn(), move.side, price,
+                               f"bought {filled} @ {price}c", force=True)  # fmt: skip
             if self.mode == "live" and self.ws.resting_take_profit and plan.leg == "pullback":
                 await self._place_take_profit(plan, m)
         else:
@@ -1648,6 +1658,42 @@ class WeatherEngine:
             else:
                 plan.count, plan.done = 0, True
             plan.tp_order_id, plan.tp_price = None, 0
+
+    # --- what the bot saw at every trend dip buy and skip ---------------------
+    def _dipwatch(self, event: str, plan: Plan, m: Market, now: datetime, side: Side,
+                  ask: int, why: str, book: Any = None, force: bool = False) -> None:  # fmt: skip
+        """One row per buy, and per market and reason for skips (dipwatch.csv)."""
+        key = (m.ticker, event, re.sub(r"[\d.]+", "#", why))
+        seen = self.__dict__.setdefault("_dipwatch_seen", set())
+        if key in seen and not force:
+            return
+        seen.add(key)
+        c = plan.chart or {}
+        mo = plan.momo or {}
+        up = side_is_up(plan.kind, side.value)
+        sign = 1 if up else -1
+        tr = self.price_history.trends(plan.asset, now)
+        vwap, band, price = c.get("vwap"), c.get("band"), c.get("price")
+        sep = plan.sep_now or (None, None, None)
+        row = {
+            "event": event, "ticker": m.ticker, "coin": plan.asset, "why": why,
+            "secs_in": round((now - plan.open_time).total_seconds()),
+            "side": "up" if up else "down", "ask": ask,
+            "mood": c.get("mood"), "trend30": c.get("trend"),
+            "vs_vwap_bands": (round((price - vwap) / band, 2)
+                              if price and vwap and band else None),
+            "spike": c.get("spike"), "wick_up": c.get("wick_up"), "wick_down": c.get("wick_down"),
+            "trend_1h_pct": tr.get("1h"), "trend_4h_pct": tr.get("4h"),
+            "coin_60s_moves_with": (round(sign * mo["move60"], 2)
+                                    if mo.get("move60") is not None else None),
+            "same_way": mo.get("same_way"), "volume_x": mo.get("volume_x"),
+            "sep_moves": sep[0], "sep_pct": sep[1],
+            "book_ask_size": book[1] if book else None, "book_bid": book[2] if book else None,
+            "book_bid_size": book[3] if book else None,
+        }  # fmt: skip
+        self.datalog.write("dipwatch", **row)
+        if event == "skip":
+            logger.info("trend dip skipped %s %s @%sc: %s", m.ticker, row["side"], ask, why)
 
     # --- live: resting take-profit order -----------------------------------
     async def _place_take_profit(self, plan: Plan, m: Market) -> None:
