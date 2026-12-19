@@ -87,6 +87,7 @@ class Plan:
     skip_side: Side | None = None
     skip_ask: int = 0
     tp_price: int = 0
+    tp_exchange_index: int | None = None  # the shard the resting order sits on
     chart: dict[str, Any] | None = None  # chart mood right now (chart.py)
 
 

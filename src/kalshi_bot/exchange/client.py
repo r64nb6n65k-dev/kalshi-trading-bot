@@ -424,14 +424,26 @@ class KalshiClient:
 
         return result
 
-    async def cancel_order(self, order_id: str) -> Order:
+    async def cancel_order(
+        self, order_id: str, exchange_index: int | None = None, ticker: str | None = None
+    ) -> Order:
+        # Kalshi: "A cancellation sent to an exchange shard other than the one the
+        # order rests on returns 404, even though the order is still resting", and
+        # an order_id alone can't say which shard. Without the market ticker the
+        # cancel goes to shard 0. So send the ticker (auto-routes) or the shard.
+        params: dict[str, Any] = {}
+        if ticker:
+            params["market_ticker"] = ticker
+        if exchange_index is not None:
+            params["exchange_index"] = int(exchange_index)
         data = await self._request(
             "DELETE",
             f"/portfolio/events/orders/{order_id}",
+            params=params,
         )
 
         return Order(
-            order_id=data["order_id"],
+            order_id=data.get("order_id") or order_id,
             ticker="",
             status="canceled",
             client_order_id=data.get("client_order_id"),

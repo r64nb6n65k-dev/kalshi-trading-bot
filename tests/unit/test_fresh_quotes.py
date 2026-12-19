@@ -38,6 +38,8 @@ class LiveFake:
         self.sent: list[Any] = []
         self.canceled: list[str] = []
         self.positions: list[Any] = []
+        self.resting: list[Any] = []
+        self.cancel_fails = 0  # how many cancels fail before one works
 
     async def get_orderbook(self, ticker: str, depth: int | None = None) -> dict[str, Any]:
         return self.book
@@ -48,8 +50,15 @@ class LiveFake:
         resting = order.time_in_force.value == "good_till_canceled"
         return Resp(0 if resting else order.count, price, f"o{len(self.sent)}")
 
-    async def cancel_order(self, order_id: str) -> Any:
+    async def cancel_order(self, order_id: str, exchange_index: Any = None, ticker: Any = None) -> Any:
+        assert ticker, "cancel must name the market"
+        if self.cancel_fails > 0:
+            self.cancel_fails -= 1
+            raise RuntimeError("404 not found")
         self.canceled.append(order_id)
+
+    async def get_orders(self, **params: Any) -> list[Any]:
+        return list(self.resting)
 
     async def get_positions(self, **params: Any) -> list[Any]:
         return list(self.positions)
@@ -91,17 +100,19 @@ def test_buy_limit_never_above_75(tmp_path: Path) -> None:
     assert eng.client.sent[0].count * 75 <= 73 * 136  # never more money than planned
 
 
-def _holding(plan: Plan) -> None:
+def _holding(plan: Plan, eng: Any = None) -> None:
     plan.leg, plan.side, plan.entry, plan.count, plan.bought = "pullback", Side.YES, 60, 160, 160
+    if eng is not None:
+        eng.client.positions = [Pos(TICKER, 160)]  # what Kalshi shows
 
 
 def test_bail_sells_with_five_cents_room_take_profit_at_the_bid(tmp_path: Path) -> None:
     eng, plan = _setup(tmp_path, {"yes": [[29, 500]], "no": [[69, 500]]})  # bid 29
-    _holding(plan)
+    _holding(plan, eng)
     _go(eng, plan, Move(False, Side.YES, 30, 160, "trend dip: bail at 30c (paid 60c)", leg="pullback"))
     assert eng.client.sent[-1].yes_price == 24 and eng.client.sent[-1].action.value == "sell"
     eng, plan = _setup(tmp_path, {"yes": [[71, 500]], "no": [[27, 500]]})  # bid 71
-    _holding(plan)
+    _holding(plan, eng)
     _go(eng, plan, Move(False, Side.YES, 70, 160, "trend dip: took +10c (paid 60c)", leg="pullback"))
     assert eng.client.sent[-1].yes_price == 70  # the target (Kalshi fills at the 71c bid)
 
@@ -189,3 +200,49 @@ def test_underdog_is_paper_only_while_live(tmp_path: Path) -> None:
     assert eng.client.sent[0].action.value == "buy" and plan.leg == "underdog"
     tp = eng.client.sent[1]
     assert tp.action.value == "sell" and tp.no_price == plan.entry + 10
+
+
+class Rest:
+    def __init__(self, order_id: str, side: Side) -> None:
+        from kalshi_bot.exchange.models import Action
+
+        self.order_id, self.side, self.action = order_id, side, Action.SELL
+        self.yes_price, self.no_price = 69, None
+
+
+def test_bail_also_cancels_resting_sells_the_bot_lost_track_of(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[60, 500]], "no": [[34, 500]]})
+    _go(eng, plan, Move(True, Side.YES, 68, 147, "trend dip: YES pulled back", leg="pullback"))
+    n = plan.count
+    eng.client.positions = [Pos(TICKER, n)]
+    eng.client.resting = [Rest("o2", Side.YES), Rest("lost", Side.YES)]
+    eng.client.book = {"yes": [[37, 500]], "no": [[61, 500]]}
+    _go(eng, plan, Move(False, Side.YES, 38, n, "trend dip: bail", leg="pullback"))
+    assert eng.client.canceled == ["o2", "lost"] and eng._orphan_watch == {}
+
+
+def test_dec19_orphan_take_profit_is_cancelled_or_undone(tmp_path: Path) -> None:
+    """Dec 19 2:45 PM: bought 81 Up @59, bailed @28, but the +10c sell order stayed
+    on Kalshi, filled at 69 later and opened 81 Down @31 the bot never meant to own."""
+    eng, plan = _setup(tmp_path, {"yes": [[58, 500]], "no": [[41, 500]]})
+    _go(eng, plan, Move(True, Side.YES, 59, 81, "trend dip: YES pulled back", leg="pullback"))
+    n = plan.count
+    eng.client.positions = [Pos(TICKER, n)]
+    eng.client.cancel_fails = 4  # both tries at the bail fail, and the first cycle too
+    eng.client.book = {"yes": [[28, 500]], "no": [[70, 500]]}
+    _go(eng, plan, Move(False, Side.YES, 28, n, "trend dip: bail at 28c", leg="pullback"))
+    assert plan.count == 0 and "o2" in eng._stale_orders  # not cancelled yet: kept on a list
+    m = mkt(28, 30)
+    # next cycle: still can't cancel; Kalshi shows we're flat -> nothing to undo
+    asyncio.run(eng._guard_positions({}, {TICKER: m}))
+    assert "o2" in eng._stale_orders and len(eng.client.sent) == 3
+    # the price comes back to 69 and the stuck order fills: now 81 Down are held
+    eng.client.book = {"yes": [[68, 500]], "no": [[30, 500]]}
+    asyncio.run(eng._guard_positions({TICKER: -n}, {TICKER: m}))
+    assert eng.client.canceled == ["o2"] and eng._stale_orders == {}
+    fix = eng.client.sent[-1]
+    assert fix.action.value == "sell" and fix.side is Side.NO and fix.count == n
+    assert fix.time_in_force.value == "immediate_or_cancel" and eng._orphan_watch == {}
+    # a later manual Down trade by the owner is never touched
+    asyncio.run(eng._guard_positions({TICKER: -50}, {TICKER: m}))
+    assert eng.client.sent[-1] is fix

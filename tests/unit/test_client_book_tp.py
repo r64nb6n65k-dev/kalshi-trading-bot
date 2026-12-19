@@ -57,3 +57,13 @@ def test_resting_sell_has_no_reduce_only() -> None:
     assert ioc["time_in_force"] == "immediate_or_cancel" and ioc["reduce_only"] is True
     buy = _payload(TimeInForce.IMMEDIATE_OR_CANCEL, Action.BUY)
     assert buy["reduce_only"] is False
+
+
+def test_cancel_names_the_market_so_kalshi_finds_the_order() -> None:
+    # Without market_ticker Kalshi only looks on shard 0 and answers 404 even
+    # though the order is still resting (the Dec 19 orphan take-profit).
+    sent: list[dict[str, Any]] = []
+    c = _client({"order_id": "o9", "reduced_by": "81.00", "ts_ms": 1}, sent)
+    asyncio.run(c.cancel_order("o9", None, "KXBTC15M-X"))
+    assert sent[0]["method"] == "DELETE" and sent[0]["path"].endswith("/o9")
+    assert sent[0]["params"] == {"market_ticker": "KXBTC15M-X"}
