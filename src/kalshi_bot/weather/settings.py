@@ -125,6 +125,20 @@ class WeatherSettings(BaseModel):
     # --- the 15-minute plan (fifteen.py) ---------------------------------
     fifteen: bool = Field(default=True, description="Run the 15-minute plan on every 15M market.")
     fifteen_poll_seconds: float = Field(default=3.0, gt=0)
+    lagwatch: bool = Field(
+        default=True,
+        description="Log only: several times a second, when Bitcoin's fair value for the "
+        "current 15-min market moves, read Kalshi's live order book and log fair vs the real "
+        "asks (lagwatch.csv). Never trades.",
+    )
+    lag_markets: list[str] = Field(default=["BTC"])
+    lag_trigger_cents: float = Field(default=3.0, gt=0, description="Fair-value move that "
+                                     "triggers a book read.")  # fmt: skip
+    lag_baseline_seconds: float = Field(default=30.0, gt=0)
+    lag_min_gap_seconds: float = Field(default=0.5, gt=0, description="Max ~2 book reads/s.")
+    lag_edge_cents: float = Field(default=4.0, description="Ask this far under fair: recheck "
+                                  "3 s and 10 s later.")  # fmt: skip
+    lag_tick_seconds: float = Field(default=0.25, gt=0)
     fresh_quotes: bool = Field(
         default=True,
         description="Read the market's live order book right before each 15-minute order "
