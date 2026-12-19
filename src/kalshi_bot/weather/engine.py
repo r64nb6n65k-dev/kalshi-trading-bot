@@ -87,6 +87,7 @@ from kalshi_bot.weather.prices import (
     price_verdict,
     vol_per_sqrt_second,
 )
+from kalshi_bot.weather.lagwatch import LagWatch, fair_yes
 from kalshi_bot.weather.separation import MarketLog, separation
 from kalshi_bot.weather.settings import WeatherSettings
 from kalshi_bot.weather.setups import decide_setups, momentum
@@ -238,6 +239,8 @@ class WeatherEngine:
         self.market_log = MarketLog(self.data_dir)
         self.price_history = PriceHistory(self.data_dir / "price_history.json")
         self.chart_history = ChartHistory(self.data_dir / "chart_bars.json")
+        self.lag_watch = LagWatch()
+        self.lag_markets: dict[str, Market] = {}
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
         self._price_day = ""
@@ -1387,6 +1390,9 @@ class WeatherEngine:
                         await self._adopt_take_profit(plan, m)
                 self.fifteen_plans[m.ticker] = plan
             status["markets"] += 1
+            if self.ws.lagwatch and (m.ticker.split("-")[0].upper().removeprefix("KX")
+                                     .removesuffix("15M")) in self.ws.lag_markets:  # fmt: skip
+                self.lag_markets[m.ticker] = m
             if asset is not None and asset not in CRYPTO and in_futures_break(close):
                 plan.note = "futures daily break (5-6pm ET): skipped"
                 continue
@@ -1886,6 +1892,47 @@ class WeatherEngine:
         if changed:
             self._save_watch()
 
+    async def _lag_loop(self) -> None:
+        """Log-only: does Kalshi lag Bitcoin at real order-book prices? (lagwatch.py)"""
+        while self._running:
+            try:
+                await self.lag_tick()
+            except Exception:  # noqa: BLE001 - measuring must never stop the bot
+                logger.exception("lagwatch tick failed")
+            await asyncio.sleep(self.ws.lag_tick_seconds)
+
+    async def lag_tick(self) -> None:
+        now = self.now_fn()
+        open_now = {t for t, m in self.lag_markets.items()
+                    if (_parse_ts(m.close_time) or now) > now}  # fmt: skip
+        for t in [t for t in self.lag_markets if t not in open_now]:
+            del self.lag_markets[t]
+        self.lag_watch.forget_closed(open_now)
+        for ticker in sorted(open_now):
+            m = self.lag_markets[ticker]
+            close = _parse_ts(m.close_time)
+            asset = asset_for(ticker.split("-")[0])
+            if close is None or asset is None or self.price_feed is None:
+                continue
+            left = (close - now).total_seconds()
+            if left < 20 or left > 890:
+                continue
+            ticks = self.price_feed.snapshot(PRODUCTS[asset])
+            if not ticks:
+                continue
+            age_ms = (now - ticks[-1].timestamp).total_seconds() * 1000
+            if age_ms > 10_000:
+                continue
+            got = fair_yes(m, ticks[-1].price, vol_per_sqrt_second(ticks, now), left)
+            if got is None:
+                continue
+            fair, sep = got
+            why = self.lag_watch.due(ticker, fair, time.monotonic(), self.ws.lag_trigger_cents,
+                                     self.ws.lag_baseline_seconds, self.ws.lag_min_gap_seconds)
+            if why:
+                await self.lag_watch.check(self, m, fair, sep, ticks[-1].price, left, age_ms, why)
+                return  # one book read per tick
+
     def _chart_rules(self) -> ChartRules:
         return ChartRules(trend_moves=self.ws.chart_trend_moves,
                           spike_moves=self.ws.chart_spike_moves,
@@ -1944,6 +1991,7 @@ class WeatherEngine:
         n = 0
         fast_task: asyncio.Task[None] | None = None
         fifteen_task: asyncio.Task[None] | None = None
+        lag_task: asyncio.Task[None] | None = None
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
@@ -1951,6 +1999,8 @@ class WeatherEngine:
                 fast_task = asyncio.create_task(self._fast_loop(), name="sports-prices")
             if self.ws.fifteen:
                 fifteen_task = asyncio.create_task(self._fifteen_loop(), name="fifteen")
+            if self.ws.fifteen and self.ws.lagwatch and self.price_feed is not None:
+                lag_task = asyncio.create_task(self._lag_loop(), name="lagwatch")
         try:
             while self._running:
                 try:
@@ -1967,7 +2017,7 @@ class WeatherEngine:
                 await asyncio.sleep(self.ws.poll_interval)
         finally:
             self._running = False
-            for task in (fast_task, fifteen_task):
+            for task in (fast_task, fifteen_task, lag_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
