@@ -1653,6 +1653,7 @@ class WeatherEngine:
             plan.path = []
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
+            plan.bail_since = None
             plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
             if plan.leg == "underdog":
                 plan.underdogs += 1
