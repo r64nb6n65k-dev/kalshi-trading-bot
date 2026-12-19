@@ -115,7 +115,9 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
     left = (plan.close_time - now).total_seconds()
 
     # --- managing a position ---------------------------------------------
-    if plan.count > 0 and plan.side is not None and plan.leg in ("scalp", "momo", "pullback"):
+    if plan.count > 0 and plan.side is not None and plan.leg in (
+        "scalp", "momo", "pullback", "underdog"
+    ):
         _, _, bid, bid_size = quotes(m, plan.side)
         plan.bid = bid
         if not bid:
@@ -131,6 +133,14 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
             if bid <= plan.entry - ws.scalp_bail:
                 return _exit(plan, bid, n, left, f"scalp: bail at {bid}c")
             plan.note = f"scalp: holding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
+            return None
+        if plan.leg == "underdog":
+            if bid >= plan.entry + ws.underdog_take_profit:
+                return _exit(plan, bid, n, left, f"trend underdog: took +{bid - plan.entry}c")
+            if bid <= plan.entry - ws.underdog_bail:
+                return _exit(plan, bid, n, left, f"trend underdog: bail at {bid}c")
+            plan.note = (f"trend underdog: holding {plan.side.value.upper()} from {plan.entry}c, "
+                         f"bid {bid}c")  # fmt: skip
             return None
         if plan.leg == "pullback":
             if bid >= plan.entry + ws.pullback_take_profit:
@@ -217,7 +227,8 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
     mood = chart.get("mood") if chart else None
     strong = trend is not None and abs(trend) >= ws.pullback_min_trend
     early = (now - plan.open_time).total_seconds() <= ws.pullback_max_entry_seconds
-    if (ws.pullback and mood in ("up", "down") and strong and early
+    dip_here = not ws.pullback_markets or series in ws.pullback_markets
+    if (ws.pullback and dip_here and mood in ("up", "down") and strong and early
             and plan.pullbacks < ws.pullback_max_per_market):  # fmt: skip
         for side in (Side.YES, Side.NO):
             up = side_is_up(plan.kind, side.value)
@@ -231,7 +242,7 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                                 f"trend dip: {side.value.upper()} pulled back to {ask}c, "
                                 f"chart {mood} ({chart['why']})",
                                 leg="pullback")  # fmt: skip
-    if ws.pullback and mood in ("up", "down") and plan.count == 0:
+    if ws.pullback and dip_here and mood in ("up", "down") and plan.count == 0:
         # A dip is on screen but a rule held the bot back: say which (logged).
         for side in (Side.YES, Side.NO):
             if side_is_up(plan.kind, side.value) != (mood == "up"):
@@ -249,6 +260,27 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                              f"{ws.pullback_max_entry_seconds / 60:g})")  # fmt: skip
             if plan.skip:
                 plan.skip_side, plan.skip_ask = side, ask
+
+    # --- cheap side with the trend ("underdog") -----------------------------
+    # The 30-min trend points one way but the coin sits just past the line the
+    # other way, so the trend's side is cheap: buy it, sell the bounce back.
+    underdog_here = not ws.underdog_markets or series in ws.underdog_markets
+    if (ws.underdog and underdog_here and trend is not None
+            and abs(trend) >= ws.underdog_min_trend
+            and left >= ws.underdog_min_left_seconds and plan.underdogs < 1
+            and plan.count == 0):  # fmt: skip
+        for side in (Side.YES, Side.NO):
+            up = side_is_up(plan.kind, side.value)
+            if up is None or up != (trend > 0):
+                continue
+            ask, ask_size, _, _ = quotes(m, side)
+            if ask and ws.underdog_min_price <= ask <= ws.underdog_max_price:
+                n = _size(ws.underdog_stake_cents, ask, ask_size)
+                if n > 0:
+                    return Move(True, side, ask, n,
+                                f"trend underdog: {side.value.upper()} cheap at {ask}c with the "
+                                f"30-min trend {trend:+.1f}, {left / 60:.1f} min left",
+                                leg="underdog")  # fmt: skip
 
     # --- chop scalp -------------------------------------------------------
     scalp_here = not ws.scalp_markets or series in ws.scalp_markets

@@ -181,6 +181,11 @@ class WeatherSettings(BaseModel):
         "too few buyers when a bail is needed. Empty = every setup coin.",
     )
     pullback: bool = Field(default=True, description="Trend dip-buy setup.")
+    pullback_markets: list[str] = Field(
+        default=["BTC", "ETH"],
+        description="Coins the trend dip trades (owner, Dec 18: both; the underdog is BTC "
+        "only). Empty = every setup coin.",
+    )
     pullback_min_price: int = Field(default=55, ge=1, le=99)
     pullback_max_price: int = Field(default=75, ge=1, le=99)
     pullback_take_profit: int = Field(default=10, ge=1)
@@ -209,6 +214,27 @@ class WeatherSettings(BaseModel):
         "profit on Kalshi so it fills the moment a buyer shows up (Dec 18: BTC 3:45 PM missed "
         "5 take-profit sells at 70-72c, then bailed at 30c).",
     )
+    # --- cheap side with the trend ("underdog") ----------------------------
+    underdog: bool = Field(
+        default=True,
+        description="Buy the trend's side while it is the cheap side (coin just past the "
+        "line against the 30-min trend), sell a bounce. The owner's manual setup, Dec 18.",
+    )
+    underdog_paper_only: bool = Field(
+        default=True,
+        description="When the bot runs live, only log what this setup would buy (dipwatch) "
+        "instead of trading real money, until it has proven itself on paper.",
+    )
+    underdog_markets: list[str] = Field(
+        default=["BTC"], description="Coins the underdog setup trades (owner, Dec 18: BTC only)."
+    )
+    underdog_min_trend: float = Field(default=1.5, ge=0, description="|30-min trend| needed.")
+    underdog_min_price: int = Field(default=25, ge=1, le=99)
+    underdog_max_price: int = Field(default=45, ge=1, le=99)
+    underdog_take_profit: int = Field(default=10, ge=1)
+    underdog_bail: int = Field(default=20, ge=1)
+    underdog_min_left_seconds: float = Field(default=180.0, ge=0)
+    underdog_stake_cents: int = Field(default=10_000, gt=0)
     pullback_max_per_market: int = Field(
         default=1,
         ge=0,

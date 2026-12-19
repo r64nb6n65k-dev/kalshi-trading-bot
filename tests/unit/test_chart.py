@@ -14,7 +14,8 @@ from kalshi_bot.weather.setups import decide_setups
 from tests.unit.test_fifteen import CLOSE, OPEN, at, mkt
 from tests.unit.test_setups import plan
 
-WS = WeatherSettings(momo=True, scalp=True, pullback_max_entry_seconds=900)  # any time
+WS = WeatherSettings(momo=True, scalp=True, pullback_max_entry_seconds=900, pullback_markets=[],
+                     underdog=False)  # trend dip on any coin, any time
 DAY = 29_000_000 - 29_000_000 % 1440  # a UTC midnight, in unix minutes
 
 
@@ -196,7 +197,7 @@ def test_trend_dip_needs_a_strong_trend() -> None:
 
 
 def test_trend_dip_only_in_the_first_two_minutes() -> None:
-    first = WeatherSettings()  # default: 120 s
+    first = WeatherSettings(pullback_markets=[], underdog=False)  # default: 120 s
     p = plan()
     p.chart = chart("up", 1.5, "above VWAP and climbing")
     assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=90), first) is not None
@@ -206,18 +207,58 @@ def test_trend_dip_only_in_the_first_two_minutes() -> None:
 def test_skip_reasons_say_which_rule_held_the_bot_back() -> None:
     p = plan()
     p.chart = chart("up", 1.1, "above VWAP and climbing")
-    assert decide_setups(p, mkt(60, 62), at(1), WeatherSettings()) is None
+    assert decide_setups(p, mkt(60, 62), at(1), WeatherSettings(pullback_markets=[], underdog=False)) is None
     assert p.skip == "trend only 1.1 (needs 1.3)" and p.skip_ask == 62
     p = plan()
     p.chart = chart("up", 1.6, "above VWAP and climbing")
-    assert decide_setups(p, mkt(60, 62), at(5), WeatherSettings()) is None
+    assert decide_setups(p, mkt(60, 62), at(5), WeatherSettings(pullback_markets=[], underdog=False)) is None
     assert p.skip is not None and "min into the market" in p.skip
     p = plan()
     p.chart = chart("up", 1.6, "above VWAP and climbing")
     p.pullbacks = 1
-    assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=30), WeatherSettings()) is None
+    assert decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=30), WeatherSettings(pullback_markets=[], underdog=False)) is None
     assert p.skip == "already took this market's dip"
     p = plan()
     p.chart = chart("up", 1.6, "above VWAP and climbing")
-    assert decide_setups(p, mkt(84, 86), at(1), WeatherSettings()) is None
+    assert decide_setups(p, mkt(84, 86), at(1), WeatherSettings(pullback_markets=[], underdog=False)) is None
     assert p.skip is None  # no dip on screen: nothing to explain
+
+
+ETH = "KXETH15M-26DEC161015-15"
+
+
+def test_coins_trend_dip_on_both_underdog_on_bitcoin() -> None:
+    d = WeatherSettings()
+    assert d.underdog_markets == ["BTC"] and d.pullback_markets == ["BTC", "ETH"]
+    for ticker in (plan().ticker, ETH):
+        p = plan()
+        p.ticker = ticker
+        p.chart = chart("up", 1.6, "above VWAP and climbing")
+        buy = decide_setups(p, mkt(60, 62), OPEN + timedelta(seconds=30), d)
+        assert buy is not None and buy.leg == "pullback"
+    eth = plan()
+    eth.ticker = ETH
+    eth.chart = chart("down", -1.6, "below VWAP and falling")
+    assert decide_setups(eth, mkt(65, 66), at(6), d) is None  # no underdog on Ethereum
+
+
+def test_underdog_buys_the_cheap_trend_side_and_exits() -> None:
+    d = WeatherSettings()
+    p = plan()  # Bitcoin
+    p.chart = chart("down", -1.6, "below VWAP and falling")
+    # Coin just above the line: Up 66c, Down 35c. Trend is down -> buy Down at 35c.
+    buy = decide_setups(p, mkt(65, 66), at(6), d)
+    assert buy is not None and buy.leg == "underdog" and buy.side is Side.NO and buy.price == 35
+    assert buy.count == 10_000 // 35 and "trend underdog" in buy.reason
+    assert decide_setups(plan(), mkt(65, 66), CLOSE - timedelta(seconds=150), d) is None  # < 3 min
+    weak = plan()
+    weak.chart = chart("down", -1.2)
+    assert decide_setups(weak, mkt(65, 66), at(6), d) is None  # trend too weak
+    p.leg, p.side, p.entry, p.count, p.bought, p.underdogs = "underdog", Side.NO, 35, 285, 285, 1
+    assert decide_setups(p, mkt(60, 62), at(7), d) is None  # Down bid 38: hold
+    take = decide_setups(p, mkt(52, 54), at(7), d)  # Down bid 46: +11
+    assert take is not None and not take.buy and "took" in take.reason
+    bail = decide_setups(p, mkt(84, 86), at(7), d)  # Down bid 14: -21
+    assert bail is not None and "bail" in bail.reason
+    p.count = 0
+    assert decide_setups(p, mkt(65, 66), at(8), d) is None  # one per market
