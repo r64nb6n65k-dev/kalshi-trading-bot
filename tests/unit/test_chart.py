@@ -15,7 +15,7 @@ from tests.unit.test_fifteen import CLOSE, OPEN, at, mkt
 from tests.unit.test_setups import plan
 
 WS = WeatherSettings(momo=True, scalp=True, pullback_max_entry_seconds=900, pullback_markets=[],
-                     underdog=False)  # trend dip on any coin, any time
+                     underdog=False, bail_confirm_seconds=0)  # trend dip on any coin, any time
 DAY = 29_000_000 - 29_000_000 % 1440  # a UTC midnight, in unix minutes
 
 
@@ -243,7 +243,7 @@ def test_coins_trend_dip_on_both_underdog_on_bitcoin() -> None:
 
 
 def test_underdog_buys_the_cheap_trend_side_and_exits() -> None:
-    d = WeatherSettings()
+    d = WeatherSettings(bail_confirm_seconds=0)
     p = plan()  # Bitcoin
     p.chart = chart("down", -1.6, "below VWAP and falling")
     # Coin just above the line: Up 66c, Down 35c. Trend is down -> buy Down at 35c.
@@ -262,3 +262,23 @@ def test_underdog_buys_the_cheap_trend_side_and_exits() -> None:
     assert bail is not None and "bail" in bail.reason
     p.count = 0
     assert decide_setups(p, mkt(65, 66), at(8), d) is None  # one per market
+
+
+def test_bail_waits_for_the_drop_to_hold() -> None:
+    d = WeatherSettings(pullback_markets=[])
+    p = plan()
+    p.chart = chart("up", 1.6, "above VWAP and climbing")
+    p.leg, p.side, p.entry, p.count, p.bought = "pullback", Side.YES, 59, 81, 81
+    t0 = at(2)
+    assert decide_setups(p, mkt(28, 29), t0, d) is None  # 28c: start the 5 s check
+    assert "confirming" in p.note
+    assert decide_setups(p, mkt(35, 36), t0 + timedelta(seconds=4), d) is None  # bounced
+    assert p.bail_since is None
+    assert decide_setups(p, mkt(28, 29), t0 + timedelta(seconds=8), d) is None
+    out = decide_setups(p, mkt(28, 29), t0 + timedelta(seconds=14), d)  # held 6 s: bail
+    assert out is not None and "bail" in out.reason
+    q = plan()
+    q.chart = chart("up", 1.6)
+    q.leg, q.side, q.entry, q.count, q.bought = "pullback", Side.YES, 59, 81, 81
+    hard = decide_setups(q, mkt(13, 14), t0, d)  # 46c below: no waiting
+    assert hard is not None and "bail" in hard.reason

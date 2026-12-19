@@ -110,6 +110,21 @@ def _exit(plan: Plan, bid: int, n: int, left: float, why: str) -> Move:
                 leg=plan.leg or "")  # fmt: skip
 
 
+
+def _bail_now(plan: Plan, bid: int, bail: int, now: datetime, ws: WeatherSettings) -> bool:
+    """Bail only if the drop holds for a few seconds (or is very deep)."""
+    if bid <= plan.entry - ws.bail_hard_cents:
+        return True
+    if bid > plan.entry - bail:
+        plan.bail_since = None
+        return False
+    if plan.bail_since is None:
+        plan.bail_since = now
+    if (now - plan.bail_since).total_seconds() >= ws.bail_confirm_seconds:
+        return True
+    plan.note = f"below the bail level at {bid}c: confirming before selling"
+    return False
+
 def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | None:
     """Entry or exit for the scalp / momentum setups (one position at a time)."""
     left = (plan.close_time - now).total_seconds()
@@ -137,21 +152,25 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
         if plan.leg == "underdog":
             if bid >= plan.entry + ws.underdog_take_profit:
                 return _exit(plan, bid, n, left, f"trend underdog: took +{bid - plan.entry}c")
-            if bid <= plan.entry - ws.underdog_bail:
+            if _bail_now(plan, bid, ws.underdog_bail, now, ws):
                 return _exit(plan, bid, n, left, f"trend underdog: bail at {bid}c")
             plan.note = (f"trend underdog: holding {plan.side.value.upper()} from {plan.entry}c, "
                          f"bid {bid}c")  # fmt: skip
+            if plan.bail_since is not None:
+                plan.note += " · below the bail level: confirming before selling"
             return None
         if plan.leg == "pullback":
             if bid >= plan.entry + ws.pullback_take_profit:
                 return _exit(plan, bid, n, left, f"trend dip: took +{bid - plan.entry}c")
-            if bid <= plan.entry - ws.pullback_bail:
+            if _bail_now(plan, bid, ws.pullback_bail, now, ws):
                 return _exit(plan, bid, n, left, f"trend dip: bail at {bid}c")
             up = side_is_up(plan.kind, plan.side.value)
             trend = (plan.chart or {}).get("trend")
             if ws.chart and up is not None and trend is not None and (trend < 0 if up else trend > 0):
                 return _exit(plan, bid, n, left, f"trend dip: trend turned ({trend:+.1f}), out at {bid}c")
             plan.note = f"trend dip: holding {plan.side.value.upper()} from {plan.entry}c, bid {bid}c"
+            if plan.bail_since is not None:
+                plan.note += " · below the bail level: confirming before selling"
             return None
         # momentum
         if bid >= ws.momo_take_profit:

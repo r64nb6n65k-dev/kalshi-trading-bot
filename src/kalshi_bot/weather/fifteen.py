@@ -86,6 +86,7 @@ class Plan:
     skip: str | None = None  # why a trend dip on screen was not bought (this cycle)
     skip_side: Side | None = None
     skip_ask: int = 0
+    bail_since: datetime | None = None  # when the price first reached the bail level
     tp_price: int = 0
     chart: dict[str, Any] | None = None  # chart mood right now (chart.py)
 

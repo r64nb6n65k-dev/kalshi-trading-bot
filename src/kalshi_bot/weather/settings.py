@@ -203,6 +203,16 @@ class WeatherSettings(BaseModel):
     pullback_min_price: int = Field(default=55, ge=1, le=99)
     pullback_max_price: int = Field(default=75, ge=1, le=99)
     pullback_take_profit: int = Field(default=10, ge=1)
+    bail_confirm_seconds: float = Field(
+        default=5.0,
+        ge=0,
+        description="Trend dip / underdog: only bail if the price is still at or below the "
+        "bail level this many seconds later (Dec 19 2:47 PM: BTC dipped $50 for ~4 s, the bot "
+        "bailed at 28c, then it hit the 69c take-profit 2.5 min later).",
+    )
+    bail_hard_cents: int = Field(
+        default=45, ge=1, description="Always bail at once this far below the buy price."
+    )
     pullback_bail: int = Field(
         default=30,
         ge=1,
