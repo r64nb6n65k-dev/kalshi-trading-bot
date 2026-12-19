@@ -81,6 +81,8 @@ class Plan:
     momo: dict[str, Any] | None = None  # momentum of the real price right now
     trades: int = 0  # trades opened in this market
     pullbacks: int = 0  # trend dip-buys opened in this market
+    tp_order_id: str | None = None  # live: resting take-profit sell on Kalshi
+    tp_price: int = 0
     chart: dict[str, Any] | None = None  # chart mood right now (chart.py)
 
 
