@@ -81,6 +81,7 @@ class Plan:
     momo: dict[str, Any] | None = None  # momentum of the real price right now
     trades: int = 0  # trades opened in this market
     pullbacks: int = 0  # trend dip-buys opened in this market
+    underdogs: int = 0  # cheap-side-with-the-trend buys opened in this market
     tp_order_id: str | None = None  # live: resting take-profit sell on Kalshi
     skip: str | None = None  # why a trend dip on screen was not bought (this cycle)
     skip_side: Side | None = None

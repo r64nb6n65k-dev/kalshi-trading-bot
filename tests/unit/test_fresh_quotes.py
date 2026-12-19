@@ -174,3 +174,18 @@ def test_dipwatch_logs_buys_and_skips(tmp_path: Path) -> None:
     assert [r["event"] for r in rows] == ["skip", "buy"]
     assert "dip gone" in rows[0]["why"] and rows[0]["ask"] == 80
     assert rows[1]["side"] == "up" and rows[1]["trend30"] == 1.5 and rows[1]["vs_vwap_bands"] == 2.0
+
+
+def test_underdog_is_paper_only_while_live(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[64, 500]], "no": [[34, 500]]})
+    plan.kind = "greater"
+    mv = Move(True, Side.NO, 35, 285, "trend underdog: NO cheap at 35c", leg="underdog")
+    _go(eng, plan, mv)
+    assert eng.client.sent == [] and "paper-only" in plan.note
+    rows = list(eng.datalog.rows("dipwatch"))
+    assert rows and "would buy" in rows[-1]["why"]
+    eng.ws = eng.ws.model_copy(update={"underdog_paper_only": False})
+    _go(eng, plan, mv)
+    assert eng.client.sent[0].action.value == "buy" and plan.leg == "underdog"
+    tp = eng.client.sent[1]
+    assert tp.action.value == "sell" and tp.no_price == plan.entry + 10

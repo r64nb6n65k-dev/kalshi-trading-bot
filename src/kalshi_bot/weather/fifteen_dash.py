@@ -114,6 +114,7 @@ def build_trades(
                     "Scalp" if reason.startswith("scalp")
                     else "Momentum" if reason.startswith("momentum")
                     else "Trend dip" if reason.startswith("trend dip")
+                    else "Underdog" if reason.startswith("trend underdog")
                     else "25¢" if reason.startswith("25c")
                     else "95¢"
                 )  # fmt: skip
@@ -332,7 +333,8 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             "count": abs(pos.count), "paid": round(pos.cost_cents / abs(pos.count)),
             "cost_cents": pos.cost_cents,
             "method": {"dip": "25¢", "late": "95¢", "scalp": "Scalp", "momo": "Momentum",
-                       "pullback": "Trend dip"}.get(p.leg, "") if p and p.leg else "",  # fmt: skip
+                       "pullback": "Trend dip", "underdog": "Underdog"}.get(p.leg, "")
+            if p and p.leg else "",  # fmt: skip
             "bid": p.bid if p else None,
             "min_left": None if left is None else round(left, 1),
             "status": "waiting for Kalshi's result" if left is not None and left <= 0
@@ -364,7 +366,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
         "storage": storage_status(engine.data_dir),
         "methods": {
             m: _tally([t for t in trades if t["method"] == m])
-            for m in ("Scalp", "Momentum", "Trend dip", "95¢", "25¢")
+            for m in ("Scalp", "Momentum", "Trend dip", "Underdog", "95¢", "25¢")
         },
         "in_play_cents": sum(b["cost_cents"] for b in open_bets),
         "sell_checks": sell_checks(rows),
@@ -386,7 +388,17 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             f"{engine.ws.scalp_window_seconds / 60:g} min): ${engine.ws.scalp_stake_cents / 100:,.0f}"
             f" at {engine.ws.scalp_max_price}¢ or less, sell +{engine.ws.scalp_take_profit}¢, "
             f"bail {engine.ws.scalp_bail}¢ below",
+            "Underdog": ("" if engine.ws.underdog else "SWITCHED OFF · ")
+            + (f"{'/'.join(engine.ws.underdog_markets)} only · " if engine.ws.underdog_markets else "")
+            + ("PAPER ONLY while live · " if engine.ws.underdog_paper_only and engine.mode == "live"
+               else "")
+            + f"30-min trend {engine.ws.underdog_min_trend:g}+ but the coin sits just past the line, "
+            f"so the trend's side is cheap: ${engine.ws.underdog_stake_cents / 100:,.0f} on it at "
+            f"{engine.ws.underdog_min_price}-{engine.ws.underdog_max_price}¢ with "
+            f"{engine.ws.underdog_min_left_seconds / 60:g}+ min left, sell "
+            f"+{engine.ws.underdog_take_profit}¢, bail {engine.ws.underdog_bail}¢ below · 1 per market",
             "Trend dip": ("" if engine.ws.pullback else "SWITCHED OFF · ")
+            + (f"{'/'.join(engine.ws.pullback_markets)} only · " if engine.ws.pullback_markets else "")
             + f"chart trending (above/below VWAP, 30-min trend {engine.ws.pullback_min_trend:g}+ "
             f"moves): ${engine.ws.pullback_stake_cents / 100:,.0f} on the trend's side at "
             f"{engine.ws.pullback_min_price}-{engine.ws.pullback_max_price}¢, sell "
@@ -543,8 +555,8 @@ function render(d){
   const fmtp=x=>x==null?'–':Number(x).toLocaleString(undefined,{maximumFractionDigits:2});
   $('charts').innerHTML=(d.charts||[]).map(c=>card(c.coin,c.mood,
     `${esc(c.why)}<br>Price ${fmtp(c.price)} · VWAP ${fmtp(c.vwap)}<br>${c.minutes} min of candles`)).join('')||'<div class=sub>No chart yet</div>';
-  const ms=d.methods,set=d.settings,mset={'Scalp':set.Scalp,'Momentum':set.Momentum,'Trend dip':set['Trend dip'],'95¢':set.late,'25¢':set.dip};
-  $('methods').innerHTML=['Scalp','Momentum','Trend dip'].filter(k=>ms[k]).map(k=>
+  const ms=d.methods,set=d.settings,mset={'Scalp':set.Scalp,'Momentum':set.Momentum,'Trend dip':set['Trend dip'],'Underdog':set.Underdog,'95¢':set.late,'25¢':set.dip};
+  $('methods').innerHTML=['Trend dip','Underdog','Scalp','Momentum'].filter(k=>ms[k]).map(k=>
     card(k,signed(ms[k].pnl_cents),
       `${ms[k].wins} won · ${ms[k].losses} lost<br>${esc(mset[k]||'')}`,cls(ms[k].pnl_cents))).join('');
   const TC=d.trend_check||{};

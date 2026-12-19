@@ -1378,6 +1378,9 @@ class WeatherEngine:
                     else:  # the setups (a deploy restarts the bot mid-market)
                         plan.leg = ("scalp" if plan.entry < 50 else
                                     "pullback" if plan.entry < 80 else "momo")  # fmt: skip
+                        if plan.entry < 50 and self.ws.underdog and not self.ws.scalp:
+                            plan.leg = "underdog"
+                            plan.underdogs = 1
                         plan.trades = 1
                         plan.pullbacks = 1 if plan.leg == "pullback" else 0
                     if self.mode == "live" and self.ws.resting_take_profit:
@@ -1552,11 +1555,13 @@ class WeatherEngine:
         if move.buy:
             lo, hi = (
                 (self.ws.pullback_min_price, self.ws.pullback_max_price)
-                if move.leg == "pullback" else (1, move.price + self.ws.order_buy_slip)
+                if move.leg == "pullback"
+                else (self.ws.underdog_min_price, self.ws.underdog_max_price)
+                if move.leg == "underdog" else (1, move.price + self.ws.order_buy_slip)
             )  # fmt: skip
             if not ask or not lo <= ask <= hi:
                 plan.note = f"dip gone: ask now {ask or 'none'}c (saw {move.price}c)"
-                if move.leg == "pullback":
+                if move.leg in ("pullback", "underdog"):
                     self._dipwatch("skip", plan, m, self.now_fn(), move.side, ask,
                                    plan.note, book=q)  # fmt: skip
                 return None
@@ -1569,8 +1574,8 @@ class WeatherEngine:
         if not bid:
             plan.note = "no buyers in the book right now"
             return None
-        if _is_take(move) and self.ws.resting_take_profit and plan.leg == "pullback":
-            target = min(99, plan.entry + self.ws.pullback_take_profit)
+        if _is_take(move) and self.ws.resting_take_profit and plan.leg in ("pullback", "underdog"):
+            target = min(99, plan.entry + self._take_cents(plan))
             if bid < target:
                 return None
             return target, move.count, target  # what a resting order at the target gets
@@ -1581,6 +1586,12 @@ class WeatherEngine:
         self, plan: Plan, m: Market, move: Move, positions: dict[str, int]
     ) -> None:
         action = Action.BUY if move.buy else Action.SELL
+        if (move.buy and move.leg == "underdog" and self.mode == "live"
+                and self.ws.underdog_paper_only):  # fmt: skip
+            self._dipwatch("skip", plan, m, self.now_fn(), move.side, move.price,
+                           "underdog is paper-only while live: would buy here")  # fmt: skip
+            plan.note = f"underdog (paper-only): would buy {move.side.value.upper()} at {move.price}c"
+            return
         if not move.buy and self.mode == "live" and plan.tp_order_id:
             if _is_take(move):
                 return  # the resting order on Kalshi takes the profit
@@ -1625,10 +1636,13 @@ class WeatherEngine:
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
             plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
-            if plan.leg == "pullback":
+            if plan.leg == "underdog":
+                plan.underdogs += 1
+            if plan.leg in ("pullback", "underdog"):
                 self._dipwatch("buy", plan, m, self.now_fn(), move.side, price,
                                f"bought {filled} @ {price}c", force=True)  # fmt: skip
-            if self.mode == "live" and self.ws.resting_take_profit and plan.leg == "pullback":
+            if (self.mode == "live" and self.ws.resting_take_profit
+                    and plan.leg in ("pullback", "underdog")):  # fmt: skip
                 await self._place_take_profit(plan, m)
         else:
             self._book_sell(plan, m, move.side, filled, price, move.reason)
@@ -1651,7 +1665,7 @@ class WeatherEngine:
         self._save_watch()
         if plan.count <= 0:
             self._log_path(plan, None)
-            if plan.leg in ("scalp", "momo", "pullback"):
+            if plan.leg in ("scalp", "momo", "pullback", "underdog"):
                 # Setups can trade the same market again (up to setup_max_trades).
                 plan.count, plan.leg, plan.side, plan.entry, plan.bought = 0, None, None, 0, 0
                 plan.done = plan.trades >= self.ws.setup_max_trades
@@ -1695,12 +1709,16 @@ class WeatherEngine:
         if event == "skip":
             logger.info("trend dip skipped %s %s @%sc: %s", m.ticker, row["side"], ask, why)
 
+    def _take_cents(self, plan: Plan) -> int:
+        return (self.ws.underdog_take_profit if plan.leg == "underdog"
+                else self.ws.pullback_take_profit)  # fmt: skip
+
     # --- live: resting take-profit order -----------------------------------
     async def _place_take_profit(self, plan: Plan, m: Market) -> None:
         """Rest a sell at entry + take profit, so it fills the moment a buyer shows."""
         if plan.side is None or plan.count <= 0:
             return
-        price = min(99, plan.entry + self.ws.pullback_take_profit)
+        price = min(99, plan.entry + self._take_cents(plan))
         order = OrderRequest(
             ticker=m.ticker, action=Action.SELL, side=plan.side, count=plan.count,
             type=OrderType.LIMIT,
@@ -1775,7 +1793,7 @@ class WeatherEngine:
                 plan.tp_price = (o.yes_price if plan.side is Side.YES else o.no_price) or 0
                 if plan.tp_price:
                     return
-        if plan.leg == "pullback" and plan.count > 0:
+        if plan.leg in ("pullback", "underdog") and plan.count > 0:
             await self._place_take_profit(plan, m)
 
     async def _settle_fifteen(self, now: datetime) -> None:
@@ -1809,7 +1827,7 @@ class WeatherEngine:
         self.datalog.write(
             "path", ticker=plan.ticker,
             method={"dip": "25c", "scalp": "scalp", "momo": "momentum",
-                    "pullback": "trend dip"}.get(plan.leg or "", "95c"),  # fmt: skip
+                    "pullback": "trend dip", "underdog": "underdog"}.get(plan.leg or "", "95c"),
             side=plan.side.value, paid=plan.entry, contracts=plan.bought, result=result,
             won=None if result is None else plan.side.value == result,
             lowest=low, lowest_secs_left=low_left, highest=max(b for _, b in plan.path),
