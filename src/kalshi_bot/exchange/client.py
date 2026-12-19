@@ -274,7 +274,9 @@ class KalshiClient:
             f"/markets/{ticker}/orderbook",
             params=params,
         )
-        return data.get("orderbook", {})
+        # Kalshi now wraps the book as "orderbook_fp" with yes_dollars/no_dollars
+        # string levels; older responses used "orderbook" with cent levels.
+        return data.get("orderbook_fp") or data.get("orderbook") or {}
 
     async def get_balance(self) -> Balance:
         data = await self._request("GET", "/portfolio/balance")
@@ -348,7 +350,10 @@ class KalshiClient:
             "time_in_force": time_in_force,
             "self_trade_prevention_type": "taker_at_cross",
             "post_only": (bool(order.post_only) if order.post_only is not None else False),
-            "reduce_only": action == "sell",
+            # Kalshi only accepts reduce_only on immediate-or-cancel orders
+            # ("reduce_only can only be used with IoC orders"); a resting
+            # good-till-canceled sell must go without it.
+            "reduce_only": action == "sell" and time_in_force == "immediate_or_cancel",
         }
 
         # Kalshi shards event markets. Use the authoritative market exchange index
