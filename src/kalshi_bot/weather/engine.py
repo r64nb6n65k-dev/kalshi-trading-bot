@@ -1566,8 +1566,10 @@ class WeatherEngine:
                                    plan.note, book=q)  # fmt: skip
                 return None
             limit = min(ask + self.ws.order_buy_slip, hi)
+            fixed = (self.ws.pullback_contracts if move.leg == "pullback"
+                     else self.ws.underdog_contracts if move.leg == "underdog" else 0)  # fmt: skip
             stake = move.price * move.count
-            count = max(0, stake // limit)
+            count = move.count if fixed else max(0, stake // limit)
             if self.mode == "paper" and ask_size:
                 count = min(count, ask_size)
             return (limit, count, ask) if count > 0 else None

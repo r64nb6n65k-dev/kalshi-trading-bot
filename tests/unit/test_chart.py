@@ -262,3 +262,16 @@ def test_underdog_buys_the_cheap_trend_side_and_exits() -> None:
     assert bail is not None and "bail" in bail.reason
     p.count = 0
     assert decide_setups(p, mkt(65, 66), at(8), d) is None  # one per market
+
+
+def test_fixed_contracts() -> None:
+    d = WeatherSettings(pullback_contracts=50, underdog_contracts=50)
+    eth = plan()
+    eth.ticker = ETH
+    eth.chart = chart("up", 1.6, "above VWAP and climbing")
+    buy = decide_setups(eth, mkt(60, 62), OPEN + timedelta(seconds=30), d)
+    assert buy is not None and buy.leg == "pullback" and buy.count == 50
+    p = plan()
+    p.chart = chart("down", -1.6, "below VWAP and falling")
+    under = decide_setups(p, mkt(65, 66), at(6), d)
+    assert under is not None and under.leg == "underdog" and under.count == 50

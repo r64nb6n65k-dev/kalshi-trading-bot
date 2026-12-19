@@ -110,6 +110,13 @@ def _exit(plan: Plan, bid: int, n: int, left: float, why: str) -> Move:
                 leg=plan.leg or "")  # fmt: skip
 
 
+
+def _count(contracts: int, stake_cents: int, price: int, available: int | None) -> int:
+    """Fixed contracts when set (capped by what is offered), else size by the stake."""
+    if contracts > 0:
+        return min(contracts, available) if available else contracts
+    return _size(stake_cents, price, available)
+
 def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> Move | None:
     """Entry or exit for the scalp / momentum setups (one position at a time)."""
     left = (plan.close_time - now).total_seconds()
@@ -236,7 +243,7 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                 continue
             ask, ask_size, _, _ = quotes(m, side)
             if ask and ws.pullback_min_price <= ask <= ws.pullback_max_price:
-                n = _size(ws.pullback_stake_cents, ask, ask_size)
+                n = _count(ws.pullback_contracts, ws.pullback_stake_cents, ask, ask_size)
                 if n > 0:
                     return Move(True, side, ask, n,
                                 f"trend dip: {side.value.upper()} pulled back to {ask}c, "
@@ -275,7 +282,7 @@ def decide_setups(plan: Plan, m: Market, now: datetime, ws: WeatherSettings) -> 
                 continue
             ask, ask_size, _, _ = quotes(m, side)
             if ask and ws.underdog_min_price <= ask <= ws.underdog_max_price:
-                n = _size(ws.underdog_stake_cents, ask, ask_size)
+                n = _count(ws.underdog_contracts, ws.underdog_stake_cents, ask, ask_size)
                 if n > 0:
                     return Move(True, side, ask, n,
                                 f"trend underdog: {side.value.upper()} cheap at {ask}c with the "

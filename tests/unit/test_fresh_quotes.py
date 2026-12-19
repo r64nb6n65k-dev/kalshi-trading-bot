@@ -189,3 +189,10 @@ def test_underdog_is_paper_only_while_live(tmp_path: Path) -> None:
     assert eng.client.sent[0].action.value == "buy" and plan.leg == "underdog"
     tp = eng.client.sent[1]
     assert tp.action.value == "sell" and tp.no_price == plan.entry + 10
+
+
+def test_fixed_contracts_kept_when_the_live_price_moves(tmp_path: Path) -> None:
+    eng, plan = _setup(tmp_path, {"yes": [[60, 500]], "no": [[34, 500]]})  # ask 66
+    eng.ws = eng.ws.model_copy(update={"pullback_contracts": 50})
+    _go(eng, plan, Move(True, Side.YES, 62, 50, "trend dip: YES pulled back to 62c", leg="pullback"))
+    assert eng.client.sent[0].count == 50 and eng.client.sent[0].yes_price == 68

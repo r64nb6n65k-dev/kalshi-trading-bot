@@ -202,6 +202,9 @@ class WeatherSettings(BaseModel):
         "all 3 sessions; 1.3+: +$1,537, won in all 3 (with the 30c bail, after fees).",
     )
     pullback_stake_cents: int = Field(default=50_000, gt=0)
+    pullback_contracts: int = Field(
+        default=0, ge=0, description="Fixed contracts per trend dip (0 = size by the stake)."
+    )
     pullback_max_entry_seconds: float = Field(
         default=120.0,
         ge=0,
@@ -235,6 +238,9 @@ class WeatherSettings(BaseModel):
     underdog_bail: int = Field(default=20, ge=1)
     underdog_min_left_seconds: float = Field(default=180.0, ge=0)
     underdog_stake_cents: int = Field(default=10_000, gt=0)
+    underdog_contracts: int = Field(
+        default=0, ge=0, description="Fixed contracts per underdog trade (0 = size by the stake)."
+    )
     pullback_max_per_market: int = Field(
         default=1,
         ge=0,

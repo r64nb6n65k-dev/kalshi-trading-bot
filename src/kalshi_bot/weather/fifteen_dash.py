@@ -393,14 +393,20 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
             + ("PAPER ONLY while live · " if engine.ws.underdog_paper_only and engine.mode == "live"
                else "")
             + f"30-min trend {engine.ws.underdog_min_trend:g}+ but the coin sits just past the line, "
-            f"so the trend's side is cheap: ${engine.ws.underdog_stake_cents / 100:,.0f} on it at "
+            f"so the trend's side is cheap: "
+            + (f"{engine.ws.underdog_contracts} contracts" if engine.ws.underdog_contracts
+               else f"${engine.ws.underdog_stake_cents / 100:,.0f}")
+            + " on it at "
             f"{engine.ws.underdog_min_price}-{engine.ws.underdog_max_price}¢ with "
             f"{engine.ws.underdog_min_left_seconds / 60:g}+ min left, sell "
             f"+{engine.ws.underdog_take_profit}¢, bail {engine.ws.underdog_bail}¢ below · 1 per market",
             "Trend dip": ("" if engine.ws.pullback else "SWITCHED OFF · ")
             + (f"{'/'.join(engine.ws.pullback_markets)} only · " if engine.ws.pullback_markets else "")
             + f"chart trending (above/below VWAP, 30-min trend {engine.ws.pullback_min_trend:g}+ "
-            f"moves): ${engine.ws.pullback_stake_cents / 100:,.0f} on the trend's side at "
+            f"moves): "
+            + (f"{engine.ws.pullback_contracts} contracts" if engine.ws.pullback_contracts
+               else f"${engine.ws.pullback_stake_cents / 100:,.0f}")
+            + " on the trend's side at "
             f"{engine.ws.pullback_min_price}-{engine.ws.pullback_max_price}¢, sell "
             f"+{engine.ws.pullback_take_profit}¢, bail {engine.ws.pullback_bail}¢ below or if the "
             f"trend turns · {engine.ws.pullback_max_per_market} per market",
