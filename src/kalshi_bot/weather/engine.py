@@ -1772,10 +1772,13 @@ class WeatherEngine:
         """Cancel the resting order before a bail; returns contracts still held."""
         order_id = plan.tp_order_id
         if order_id:
-            try:
-                await self.client.cancel_order(order_id)
-            except Exception as exc:  # noqa: BLE001 - it may have just filled
-                logger.warning("Cancel take-profit %s failed: %s", order_id, exc)
+            for attempt in (1, 2):
+                try:
+                    await self.client.cancel_order(order_id)
+                    break
+                except Exception as exc:  # noqa: BLE001 - it may have just filled
+                    logger.warning("Cancel take-profit %s failed (try %d): %s", order_id,
+                                   attempt, exc)  # fmt: skip
         try:
             live = await self.client.get_positions(ticker=m.ticker)
             held = next((p.position for p in live if p.ticker == m.ticker), 0)
