@@ -240,6 +240,8 @@ class WeatherEngine:
         self.price_history = PriceHistory(self.data_dir / "price_history.json")
         self.chart_history = ChartHistory(self.data_dir / "chart_bars.json")
         self.lag_watch = LagWatch()
+        self._stale_orders: dict[str, tuple[str, int | None]] = {}
+        self._orphan_watch: dict[str, tuple[Side, int]] = {}
         self.lag_markets: dict[str, Market] = {}
         # Running tally for today (UTC): ticker -> last outcome, so the dashboard
         # can say why crypto/commodity markets were or weren't bet.
@@ -1359,6 +1361,12 @@ class WeatherEngine:
             status["error"] = f"Kalshi search failed: {exc}"[:200]
             return
         positions, _, _ = await self._account()
+        try:
+            await self._guard_positions(
+                positions, {m.ticker: m for m in markets if is_fifteen(m.ticker)}
+            )
+        except Exception:  # noqa: BLE001 - the safety net must not stop trading
+            logger.exception("position guard failed")
         for m in markets:
             if not is_fifteen(m.ticker):
                 continue
@@ -1598,9 +1606,13 @@ class WeatherEngine:
                            "underdog is paper-only while live: would buy here")  # fmt: skip
             plan.note = f"underdog (paper-only): would buy {move.side.value.upper()} at {move.price}c"
             return
-        if not move.buy and self.mode == "live" and plan.tp_order_id:
-            if _is_take(move):
+        if not move.buy and self.mode == "live" and (
+            plan.tp_order_id or plan.leg in ("pullback", "underdog")
+        ):
+            if plan.tp_order_id and _is_take(move):
                 return  # the resting order on Kalshi takes the profit
+            # Clear every resting sell of ours on this market before selling, so
+            # none can fill after we're out and open the other side.
             held = await self._cancel_take_profit(plan, m)
             if held <= 0:
                 return
@@ -1641,6 +1653,7 @@ class WeatherEngine:
             plan.path = []
             plan.side, plan.entry = move.side, price
             plan.bought = plan.count = filled
+            plan.bail_since = None
             plan.entry_fee = fee_cents(price, filled, self.ws.fee_rate)
             if plan.leg == "underdog":
                 plan.underdogs += 1
@@ -1740,6 +1753,7 @@ class WeatherEngine:
             self.datalog.write("order_error", ticker=m.ticker, reason="take-profit order")
             return
         plan.tp_order_id, plan.tp_price = resp.order_id, price
+        plan.tp_exchange_index = m.exchange_index
         plan.note = f"trend dip: take-profit order resting at {price}c"
         logger.warning("LIVE take-profit order resting: sell %s x%d @%dc", plan.side.value,
                        plan.count, price)  # fmt: skip
@@ -1771,14 +1785,27 @@ class WeatherEngine:
     async def _cancel_take_profit(self, plan: Plan, m: Market) -> int:
         """Cancel the resting order before a bail; returns contracts still held."""
         order_id = plan.tp_order_id
-        if order_id:
-            for attempt in (1, 2):
-                try:
-                    await self.client.cancel_order(order_id)
-                    break
-                except Exception as exc:  # noqa: BLE001 - it may have just filled
-                    logger.warning("Cancel take-profit %s failed (try %d): %s", order_id,
-                                   attempt, exc)  # fmt: skip
+        sure = True
+        if order_id and not await self._cancel_resting(order_id, plan.tp_exchange_index, m.ticker):
+            # Could not cancel: remember it and keep trying every cycle, so it can't
+            # fill later and open a position we never meant to have.
+            self._stale_orders[order_id] = (m.ticker, plan.tp_exchange_index)
+            sure = False
+        # Belt and braces: ask Kalshi what is still resting on this market and
+        # cancel any take-profit-style sell of our side the bot lost track of.
+        try:
+            resting = await self.client.get_orders(ticker=m.ticker, status="resting")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Resting order lookup failed: %s", exc)
+            resting, sure = [], False
+        for o in resting:
+            if o.order_id == order_id or o.action is not Action.SELL or o.side is not plan.side:
+                continue
+            if not await self._cancel_resting(o.order_id, m.exchange_index, m.ticker):
+                self._stale_orders[o.order_id] = (m.ticker, m.exchange_index)
+                sure = False
+        if not sure and plan.side is not None:
+            self._orphan_watch[m.ticker] = (plan.side, plan.count)
         try:
             live = await self.client.get_positions(ticker=m.ticker)
             held = next((p.position for p in live if p.ticker == m.ticker), 0)
@@ -1788,6 +1815,76 @@ class WeatherEngine:
         self._sync_take_profit(plan, m, held)
         plan.tp_order_id = None
         return plan.count
+
+    async def _cancel_resting(self, order_id: str, exchange_index: int | None,
+                              ticker: str) -> bool:  # fmt: skip
+        for attempt in (1, 2):
+            try:
+                await self.client.cancel_order(order_id, exchange_index, ticker)
+                return True
+            except Exception as exc:  # noqa: BLE001 - it may have just filled
+                logger.warning("Cancel order %s (%s) failed (try %d): %s", order_id, ticker,
+                               attempt, exc)  # fmt: skip
+        self.datalog.write("order_error", ticker=ticker, reason=f"cancel failed: {order_id}")
+        return False
+
+    async def _guard_positions(self, positions: dict[str, int], markets: dict[str, Market]) -> None:
+        """Live safety net, every cycle, for resting take-profit orders a bail
+        could not cancel.
+
+        1. Keep trying to cancel them.
+        2. If one filled after the bot was already out, it opened the opposite
+           side (selling Up you don't own = buying Down): sell that at once.
+        Only these markets and only that side/size are touched, so the owner's
+        own manual trades are never closed.
+        """
+        if self.mode != "live":
+            return
+        for order_id, (ticker, idx) in list(self._stale_orders.items()):
+            if await self._cancel_resting(order_id, idx, ticker):
+                del self._stale_orders[order_id]
+        for ticker, (tp_side, tp_count) in list(self._orphan_watch.items()):
+            m = markets.get(ticker)
+            if m is None:  # market closed
+                del self._orphan_watch[ticker]
+                continue
+            held = positions.get(ticker, 0)
+            opposite = Side.NO if tp_side is Side.YES else Side.YES
+            if (held < 0 and opposite is Side.NO) or (held > 0 and opposite is Side.YES):
+                n = min(abs(held), tp_count)
+                await self._close_unexpected(m, opposite, n)
+                self._orphan_watch[ticker] = (tp_side, tp_count - n)
+                if tp_count - n <= 0:
+                    del self._orphan_watch[ticker]
+
+    async def _close_unexpected(self, m: Market, side: Side, n: int) -> None:
+        try:
+            book = await self.client.get_orderbook(m.ticker)
+        except Exception:  # noqa: BLE001
+            book = None
+        q = book_quotes(book, side)
+        bid = q[2] if q else 0
+        price = max(1, bid - self.ws.order_bail_slip) if bid else 1
+        order = OrderRequest(
+            ticker=m.ticker, action=Action.SELL, side=side, count=n, type=OrderType.LIMIT,
+            yes_price=price if side is Side.YES else None,
+            no_price=price if side is Side.NO else None,
+            time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL, exchange_index=m.exchange_index,
+        )  # fmt: skip
+        logger.error("UNEXPECTED POSITION %s: %s x%d - selling at %dc", m.ticker, side.value, n,
+                     price)  # fmt: skip
+        try:
+            resp = await self.client.create_order(order)
+            filled = resp.fill_count
+        except Exception:
+            logger.exception("Closing unexpected position failed: %s", order)
+            filled = 0
+        self.datalog.write(
+            "order", mode=self.mode, kind="safety", event=m.event_ticker or m.ticker,
+            ticker=m.ticker, action="sell", side=side.value, count=n, limit=price,
+            filled=filled, fill_price=price, p_model=None, p_used=None, edge=None,
+            reason=f"safety: closed a position the bot didn't mean to hold ({n} {side.value})",
+        )  # fmt: skip
 
     async def _adopt_take_profit(self, plan: Plan, m: Market) -> None:
         """After a restart, keep using a take-profit order that is still resting."""
@@ -1799,6 +1896,7 @@ class WeatherEngine:
         for o in orders:
             if o.action is Action.SELL and o.side is plan.side:
                 plan.tp_order_id = o.order_id
+                plan.tp_exchange_index = m.exchange_index
                 plan.tp_price = (o.yes_price if plan.side is Side.YES else o.no_price) or 0
                 if plan.tp_price:
                     return
