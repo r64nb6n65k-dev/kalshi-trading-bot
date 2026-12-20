@@ -167,8 +167,9 @@ class WeatherSettings(BaseModel):
     ai_markets: list[str] = Field(default_factory=lambda: ["BTC"])
     ai_model: str = Field(default="claude-opus-5-5", description="Claude model to use.")
     ai_check_minutes_left: list[float] = Field(
-        default_factory=lambda: [12.0, 8.0, 4.0],
-        description="Study the charts when this many minutes are left in each market.",
+        default_factory=lambda: [10.0, 7.0, 4.0],
+        description="Study the charts when this many minutes are left in each market "
+        "(first look after the first 5 minutes).",
     )
     ai_follow: bool = Field(
         default=True, description="Bet the side Claude thinks will win, every market "
@@ -183,6 +184,14 @@ class WeatherSettings(BaseModel):
         "this often and the bot sells if its read flips.",
     )
     ai_exit_on_flip: bool = Field(default=True, description="Sell when Claude's read flips.")
+    ai_take_profit: int = Field(
+        default=98, ge=0, le=99, description="Sell once our side can be sold for this many "
+        "cents or more (0 = off, hold to the end).",
+    )
+    ai_buy_slip: int = Field(
+        default=3, ge=0, le=10, description="Live buys: pay up to this many cents above the "
+        "ask seen in the live order book, so the order fills.",
+    )
     ai_max_price: int = Field(
         default=90, ge=1, le=99, description="Don't pay more than this for Claude's pick."
     )
