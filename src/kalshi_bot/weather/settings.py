@@ -135,6 +135,13 @@ class WeatherSettings(BaseModel):
     sure_stop_seconds: float = Field(default=20.0, ge=0)
     sure_max_spread: int = Field(default=3, ge=1, description="Skip thin markets.")
     sure_poll_seconds: float = Field(default=60.0, gt=0)
+    sure_sweep_seconds: float = Field(
+        default=300.0, gt=0, description="How often to read every open market on Kalshi."
+    )
+    sure_max_per_event: int = Field(
+        default=3, ge=1, description="Most bets on one event (e.g. one Bitcoin hour), so one "
+        "big move can't sink many bets at once.",
+    )
     sure_skip_series: list[str] = Field(
         default_factory=lambda: ["15M"],
         description="Series endings to skip: 15-minute markets were tested on 6,365 "
@@ -152,6 +159,22 @@ class WeatherSettings(BaseModel):
     )
     sure_daily_loss_limit_cents: int = Field(
         default=3_000, gt=0, description="Stop new real-money bets after losing this today."
+    )
+
+    # --- AI chart analyst (analyst.py) -------------------------------------
+    ai: bool = Field(default=True, description="Claude studies the charts (needs "
+                     "ANTHROPIC_API_KEY in Railway).")
+    ai_markets: list[str] = Field(default_factory=lambda: ["BTC"])
+    ai_model: str = Field(default="claude-opus-5-5", description="Claude model to use.")
+    ai_check_minutes_left: list[float] = Field(
+        default_factory=lambda: [12.0, 8.0, 4.0],
+        description="Study the charts when this many minutes are left in each market.",
+    )
+    ai_edge_cents: int = Field(
+        default=10, ge=1, description="Paper-bet only when Claude and Kalshi differ this much."
+    )
+    ai_daily_budget_cents: int = Field(
+        default=1_000, ge=0, description="Most to spend on Claude calls per day (rough)."
     )
 
     # --- the 15-minute plan (fifteen.py) ---------------------------------

@@ -55,12 +55,13 @@ class FakeAll:
 
     def __init__(self, markets: list[Market]) -> None:
         self.markets = markets
+        self.sweep: list[Market] = []
         self.results: dict[str, str] = {}
         self.sent: list[Any] = []
         self.events = {"KXSENATE-26": "Politics", "KXNBAGAME-26DEC20BOSNYK": "Sports"}
 
     async def get_all_markets(self, **params: Any) -> list[Market]:
-        return self.markets if "max_close_ts" in params else []
+        return self.markets if "max_close_ts" in params else self.sweep
 
     async def get_event(self, ev: str) -> dict[str, Any]:
         return {"category": self.events.get(ev, "")}
@@ -154,3 +155,53 @@ def test_restart_keeps_tracking_open_bets(tmp_path: Path) -> None:
     asyncio.run(eng2.sure_cycle())
     assert eng2._sure_open is not None and list(eng2._sure_open) == ["KXSENATE-26-X"]
     assert len([o for o in eng2.datalog.rows("order") if o.get("kind") == "sure"]) == 1
+
+
+def test_counts_every_open_event_by_category(tmp_path: Path) -> None:
+    eng = _eng(tmp_path, "paper", [_mk("KXFED-26-X", 94, 95)])
+
+    async def events(**params: Any) -> list[dict[str, Any]]:
+        assert params["status"] == "open"
+        return [{"event_ticker": "KXFED-26", "category": "Economics"},
+                {"event_ticker": "KXSENATE-26", "category": "Politics"},
+                {"event_ticker": "KXHOUSE-26", "category": "Politics"}]  # fmt: skip
+
+    eng.client.get_all_events = events  # type: ignore[attr-defined]
+    asyncio.run(eng.sure_cycle())
+    assert eng.universe["events"] == 3
+    assert eng.universe["categories"] == {"Politics": 2, "Economics": 1}
+    assert eng.sure_status["categories"] == {"Economics": 1}  # category known from the count
+
+
+def test_espn_sends_a_browser_identity() -> None:
+    from kalshi_bot.weather.sports import EspnClient
+
+    c = EspnClient()
+    assert "Mozilla" in c.headers["User-Agent"]
+    asyncio.run(c.aclose())
+
+
+def test_full_sweep_finds_games_that_close_weeks_later(tmp_path: Path) -> None:
+    far = (NOW + timedelta(days=14)).isoformat()
+    soon = (NOW + timedelta(minutes=8)).isoformat()
+    game = _mk("KXNBAGAME-26DEC20BOSNYK-BOS", 94, 95, close_time=far,
+               expected_expiration_time=soon)  # fmt: skip
+    later = _mk("KXNBAGAME-26DEC21LALDEN-LAL", 94, 95, close_time=far,
+                expected_expiration_time=(NOW + timedelta(days=1)).isoformat())  # fmt: skip
+    eng = _eng(tmp_path, "paper", [])
+    eng.client.sweep = [game, later]
+    asyncio.run(eng.sure_cycle())
+    assert eng.ledger.signed_positions() == {"KXNBAGAME-26DEC20BOSNYK-BOS": 10}
+    assert eng.sure_status["all_open"] == 2
+
+
+def test_at_most_three_bets_per_event(tmp_path: Path) -> None:
+    ms = [_mk(f"KXBTCD-26DEC2010-T4{i}000", 94, 95) for i in range(6)]
+    eng = _eng(tmp_path, "paper", ms)
+    asyncio.run(eng.sure_cycle())
+    assert len(eng.ledger.signed_positions()) == 3
+    assert eng.sure_status["skipped"]["already 3 bets on this event"] == 3
+    eng2 = _eng(tmp_path, "paper", ms)  # restart remembers
+    eng2.ledger = eng.ledger
+    asyncio.run(eng2.sure_cycle())
+    assert len(eng2.ledger.signed_positions()) == 3

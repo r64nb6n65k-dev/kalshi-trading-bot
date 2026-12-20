@@ -262,7 +262,15 @@ class EspnClient:
     BASE = "https://site.api.espn.com/apis/site/v2/sports"
 
     def __init__(self, ttl: float = 15.0, timeout: float = 15.0) -> None:
-        self._client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+        # ESPN refuses (403) requests without a normal browser identity.
+        self.headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+            "(KHTML, like Gecko) Version/17.0 Safari/605.1.15",
+            "Accept": "application/json",
+        }
+        self._client = httpx.AsyncClient(
+            timeout=timeout, follow_redirects=True, headers=self.headers
+        )
         self._cache: dict[str, tuple[float, list[Game]]] = {}
         self.ttl = ttl
 

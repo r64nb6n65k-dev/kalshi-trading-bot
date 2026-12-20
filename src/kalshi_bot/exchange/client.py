@@ -248,6 +248,25 @@ class KalshiClient:
         data = await self._request("GET", f"/markets/{ticker}")
         return Market.model_validate(data["market"])
 
+    async def get_all_events(self, **params: Any) -> list[dict[str, Any]]:
+        """Every matching event (each has Kalshi's ``category``), following the cursor."""
+        query = dict(params)
+        query.setdefault("limit", 200)
+        out: list[dict[str, Any]] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        for _ in range(500):  # safety stop
+            if cursor:
+                query["cursor"] = cursor
+            data = await self._request("GET", "/events", params=query)
+            out.extend(e for e in data.get("events", []) if isinstance(e, dict))
+            raw = data.get("cursor")
+            cursor = str(raw) if raw else None
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return out
+
     async def get_event(self, event_ticker: str) -> dict[str, Any]:
         """The event (has Kalshi's ``category``: Politics, Sports, Economics...)."""
         data = await self._request("GET", f"/events/{event_ticker}")
