@@ -135,6 +135,13 @@ class WeatherSettings(BaseModel):
     sure_stop_seconds: float = Field(default=20.0, ge=0)
     sure_max_spread: int = Field(default=3, ge=1, description="Skip thin markets.")
     sure_poll_seconds: float = Field(default=60.0, gt=0)
+    sure_sweep_seconds: float = Field(
+        default=300.0, gt=0, description="How often to read every open market on Kalshi."
+    )
+    sure_max_per_event: int = Field(
+        default=3, ge=1, description="Most bets on one event (e.g. one Bitcoin hour), so one "
+        "big move can't sink many bets at once.",
+    )
     sure_skip_series: list[str] = Field(
         default_factory=lambda: ["15M"],
         description="Series endings to skip: 15-minute markets were tested on 6,365 "

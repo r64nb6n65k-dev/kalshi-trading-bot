@@ -55,12 +55,13 @@ class FakeAll:
 
     def __init__(self, markets: list[Market]) -> None:
         self.markets = markets
+        self.sweep: list[Market] = []
         self.results: dict[str, str] = {}
         self.sent: list[Any] = []
         self.events = {"KXSENATE-26": "Politics", "KXNBAGAME-26DEC20BOSNYK": "Sports"}
 
     async def get_all_markets(self, **params: Any) -> list[Market]:
-        return self.markets if "max_close_ts" in params else []
+        return self.markets if "max_close_ts" in params else self.sweep
 
     async def get_event(self, ev: str) -> dict[str, Any]:
         return {"category": self.events.get(ev, "")}
@@ -178,3 +179,29 @@ def test_espn_sends_a_browser_identity() -> None:
     c = EspnClient()
     assert "Mozilla" in c.headers["User-Agent"]
     asyncio.run(c.aclose())
+
+
+def test_full_sweep_finds_games_that_close_weeks_later(tmp_path: Path) -> None:
+    far = (NOW + timedelta(days=14)).isoformat()
+    soon = (NOW + timedelta(minutes=8)).isoformat()
+    game = _mk("KXNBAGAME-26DEC20BOSNYK-BOS", 94, 95, close_time=far,
+               expected_expiration_time=soon)  # fmt: skip
+    later = _mk("KXNBAGAME-26DEC21LALDEN-LAL", 94, 95, close_time=far,
+                expected_expiration_time=(NOW + timedelta(days=1)).isoformat())  # fmt: skip
+    eng = _eng(tmp_path, "paper", [])
+    eng.client.sweep = [game, later]
+    asyncio.run(eng.sure_cycle())
+    assert eng.ledger.signed_positions() == {"KXNBAGAME-26DEC20BOSNYK-BOS": 10}
+    assert eng.sure_status["all_open"] == 2
+
+
+def test_at_most_three_bets_per_event(tmp_path: Path) -> None:
+    ms = [_mk(f"KXBTCD-26DEC2010-T4{i}000", 94, 95) for i in range(6)]
+    eng = _eng(tmp_path, "paper", ms)
+    asyncio.run(eng.sure_cycle())
+    assert len(eng.ledger.signed_positions()) == 3
+    assert eng.sure_status["skipped"]["already 3 bets on this event"] == 3
+    eng2 = _eng(tmp_path, "paper", ms)  # restart remembers
+    eng2.ledger = eng.ledger
+    asyncio.run(eng2.sure_cycle())
+    assert len(eng2.ledger.signed_positions()) == 3

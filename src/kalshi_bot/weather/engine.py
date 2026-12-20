@@ -100,7 +100,7 @@ from kalshi_bot.weather.stations import (
     climate_today,
     resolve_stations,
 )
-from kalshi_bot.weather.sure import favourite, favourite_order, guess_category
+from kalshi_bot.weather.sure import ends_at, favourite, favourite_order, guess_category
 from kalshi_bot.weather.strategy import Budget, Decision, WeatherStrategy
 from kalshi_bot.weather.trend import PriceHistory, side_is_up, tag
 
@@ -231,6 +231,9 @@ class WeatherEngine:
         self._sure_open: dict[str, tuple[str, Side, int, int]] | None = None  # mode, side, n, cost
         self.sure_status: dict[str, Any] = {}
         self.universe: dict[str, Any] = {}  # every open event on Kalshi, by category
+        self._sweep: list[Market] = []
+        self._sweep_at = -1e9
+        self._event_bets: dict[str, int] = {}
         self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
@@ -1367,6 +1370,15 @@ class WeatherEngine:
                           n * int(o.get("fill_price") or 0))  # fmt: skip
         return out
 
+    def _event_count(self, ev: str) -> int:
+        if ev not in self._event_bets:
+            self._event_bets[ev] = sum(
+                1 for o in self.datalog.rows("order")
+                if o.get("kind") == "sure" and o.get("action") == "buy"
+                and int(o.get("filled") or 0) and str(o.get("event")) == ev
+            )  # fmt: skip
+        return self._event_bets[ev]
+
     def _sure_lost_today(self, now: datetime) -> int:
         """Real money lost on sure bets today (after fees), in cents (positive = lost)."""
         day = now.date().isoformat()
@@ -1424,6 +1436,10 @@ class WeatherEngine:
                          "error": None}  # fmt: skip
         logger.warning("Kalshi open events: %d in %d categories", len(events), len(counts))
 
+    def _sweep_due(self, m: Market, now: datetime) -> bool:
+        end = ends_at(m)
+        return end is not None and 0 < (end - now).total_seconds() <= self.ws.sure_window_minutes * 60
+
     async def sure_cycle(self) -> None:
         now = self.now_fn()
         if hasattr(self.client, "get_all_events"):
@@ -1436,7 +1452,7 @@ class WeatherEngine:
             self._sure_open = self._sure_rebuild()
         await self._sure_settle()
         try:
-            markets = await self.client.get_all_markets(
+            soon = await self.client.get_all_markets(
                 status="open", min_close_ts=int(now.timestamp()) - 1,
                 max_close_ts=int(now.timestamp() + self.ws.sure_window_minutes * 60),
                 mve_filter="exclude",
@@ -1445,7 +1461,27 @@ class WeatherEngine:
             logger.warning("sure: market search failed: %s", exc)
             status["error"] = f"Kalshi search failed: {exc}"[:200]
             return
+        # Kalshi lists many markets (games especially) as closing days after the
+        # answer is known, so the search above misses them. Every few minutes,
+        # read every open market on Kalshi and keep the ones whose expected end
+        # is inside the window.
+        if time.monotonic() - self._sweep_at >= self.ws.sure_sweep_seconds:
+            try:
+                self._sweep = await self.client.get_all_markets(
+                    status="open", mve_filter="exclude")
+                self._sweep_at = time.monotonic()
+                status["swept"] = len(self._sweep)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sure: full sweep failed: %s", exc)
+        by_ticker = {m.ticker: m for m in self._sweep}
+        by_ticker.update({m.ticker: m for m in soon})  # fresher prices win
+        markets = list(by_ticker.values())
+        if len(self._sweep) and soon is not None:
+            fresh = {m.ticker for m in soon}
+            markets = [m for m in markets if m.ticker in fresh
+                       or self._sweep_due(m, now)]  # fmt: skip
         status["markets"] = len(markets)
+        status["all_open"] = len(self._sweep) or None
         positions, _, _ = await self._account()
         lost = self._sure_lost_today(now)
         for m in markets:
@@ -1457,6 +1493,11 @@ class WeatherEngine:
             status["candidates"] += 1
             status["categories"][cat] = status["categories"].get(cat, 0) + 1
             if positions.get(m.ticker) or m.ticker in self._sure_open:
+                continue
+            ev = m.event_ticker or m.ticker.rsplit("-", 1)[0]
+            if self._event_count(ev) >= self.ws.sure_max_per_event:
+                why = f"already {self.ws.sure_max_per_event} bets on this event"
+                status["skipped"][why] = status["skipped"].get(why, 0) + 1
                 continue
             live = self.mode == "live" and cat in self.ws.sure_live_categories
             if live and lost >= self.ws.sure_daily_loss_limit_cents:
@@ -1481,6 +1522,8 @@ class WeatherEngine:
         finally:
             self.mode = mode
         if filled:
+            ev = m.event_ticker or m.ticker.rsplit("-", 1)[0]
+            self._event_bets[ev] = self._event_count(ev) + 1
             self._sure_open[m.ticker] = ("live" if live else "paper", d.order.side, filled,
                                          filled * price)  # fmt: skip
             self.sure_status["bets"] = self.sure_status.get("bets", 0) + 1

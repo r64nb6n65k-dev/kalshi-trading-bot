@@ -360,7 +360,7 @@ const uline=uv.checked_at?`<div class=s>Watching all of Kalshi: ${uv.events} ope
 .map(([k,v])=>`${k} ${v}`).join(' · ')+'</div>':(uv.error?`<div class=s>⚠️ event count: `+
 `${uv.error}</div>`:'<div class=s>Counting every open market on Kalshi…</div>');
 $('sure').innerHTML=uline+(us.checked_at?`<div class=s>Last scan ${ago(us.checked_at)}: ${us.markets}`+
-` markets ending within the window · ${us.candidates} big favourites · ${us.bets||0} new bets`+
+` markets ending within the window`+(us.all_open?` (of ${us.all_open} open on Kalshi)`:'')+` · ${us.candidates} big favourites · ${us.bets||0} new bets`+
 (us.error?` · ⚠️ ${us.error}`:'')+`</div><div class=s>Real money on: ${
 (d.sure_live||[]).join(', ')||'none yet (all paper)'}</div>`:'<div class=s>Not scanned yet.</div>')+
 (ub.length?'<div class=scroll><table><tr><th>Category</th><th>Bets</th><th>Open</th>'+
