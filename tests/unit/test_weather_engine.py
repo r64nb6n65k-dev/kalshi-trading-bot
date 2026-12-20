@@ -82,6 +82,7 @@ def _engine(  # type: ignore[no-untyped-def]
         intraday_confidence=0.7,
         exit_margin=0.04,
         reentry_cooldown_s=600,
+        sure_min_confidence=0.9,  # old-rule plumbing tests (default keeps only 99%+)
     )
     return WeatherEngine(
         FakeKalshi(markets, result),  # type: ignore[arg-type]

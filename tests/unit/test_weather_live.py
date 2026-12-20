@@ -103,10 +103,12 @@ def test_hourly_verdict_needs_a_big_gap() -> None:
 
 
 def test_lock_bet_buys_favourite_but_not_overpriced() -> None:
-    ws = WeatherSettings()
+    assert lock_bet(_m("62° to 63°", 88, 90), Verdict(Side.YES, 0.95, "locked"), "E",
+                    "2026-10-28", {}, Budget(), WeatherSettings()) is None  # only 99%+ by default
+    ws = WeatherSettings(sure_min_confidence=0.9)
     v = Verdict(Side.YES, 0.95, "locked")
     d = lock_bet(_m("62° to 63°", 88, 90), v, "E", "2026-10-28", {}, Budget(), ws)
-    assert d is not None and d.order.yes_price == 90 and d.order.count == 1000 // 90
+    assert d is not None and d.order.yes_price == 90 and d.order.count == 10
     assert lock_bet(_m("62° to 63°", 93, 94), v, "E", "2026-10-28", {}, Budget(), ws) is None
     assert lock_bet(_m("62° to 63°", 88, 90), v, "E", "d", {"X-1": 3}, Budget(), ws) is None
     sure_no = Verdict(Side.NO, 0.995, "passed")
@@ -185,7 +187,7 @@ def test_engine_live_bets_only_decided_outcomes(tmp_path: Path) -> None:
 def test_never_buy_what_kalshi_calls_a_long_shot(price: int, bought: bool) -> None:
     v = Verdict(Side.YES, 0.95, "sure")
     d = lock_bet(_m("45° or above", max(price - 2, 0), price), v, "E", "d", {}, Budget(),
-                 WeatherSettings())  # fmt: skip
+                 WeatherSettings(sure_min_confidence=0.9))  # fmt: skip
     assert (d is not None) is bought
 
 

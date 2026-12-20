@@ -111,8 +111,8 @@ class WeatherSettings(BaseModel):
     )
 
     # --- Beyond weather (same "already decided" idea) ----------------------------
-    weather: bool = Field(default=False, description="Weather markets (off: 15-minute plan only).")
-    sports: bool = Field(default=False, description="Game-winner markets decided by live scores.")
+    weather: bool = Field(default=True, description="Weather markets already decided by readings.")
+    sports: bool = Field(default=True, description="Game-winner markets for games already over.")
     prices: bool = Field(
         default=False, description="Crypto/commodity/index markets decided by price near close."
     )
@@ -122,8 +122,40 @@ class WeatherSettings(BaseModel):
     price_window_seconds: float = Field(
         default=900.0, gt=0, description="Only judge price markets this close to their close."
     )
+    # --- Sure bets: every market, every category (sure.py) --------------------
+    sure: bool = Field(default=True, description="Scan every open market in every category.")
+    sure_contracts: int = Field(default=10, gt=0, description="Contracts per bet (all sure bets).")
+    sure_min_price: int = Field(default=93, ge=50, le=99)
+    sure_max_price: int = Field(
+        default=97, ge=50, le=99, description="Above 97c the fee eats almost all the win."
+    )
+    sure_window_minutes: float = Field(
+        default=30.0, gt=0, description="Only markets whose answer is due within this long."
+    )
+    sure_stop_seconds: float = Field(default=20.0, ge=0)
+    sure_max_spread: int = Field(default=3, ge=1, description="Skip thin markets.")
+    sure_poll_seconds: float = Field(default=60.0, gt=0)
+    sure_skip_series: list[str] = Field(
+        default_factory=lambda: ["15M"],
+        description="Series endings to skip: 15-minute markets were tested on 6,365 "
+        "markets and big favourites there lose money after fees.",
+    )
+    sure_live_categories: list[str] = Field(
+        default_factory=list,
+        description="Categories whose big-favourite bets use real money. Empty = paper only "
+        "until a category proves itself on the dashboard.",
+    )
+    sure_min_confidence: float = Field(
+        default=0.99, ge=0, le=1,
+        description="'Already happened' rules (weather, sports) must be at least this sure. "
+        "0.99 keeps only things that already happened (game over, temperature reached).",
+    )
+    sure_daily_loss_limit_cents: int = Field(
+        default=3_000, gt=0, description="Stop new real-money bets after losing this today."
+    )
+
     # --- the 15-minute plan (fifteen.py) ---------------------------------
-    fifteen: bool = Field(default=True, description="Run the 15-minute plan on every 15M market.")
+    fifteen: bool = Field(default=False, description="The 15-minute plan (off: lost money live).")
     fifteen_poll_seconds: float = Field(default=3.0, gt=0)
     lagwatch: bool = Field(
         default=True,
