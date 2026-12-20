@@ -403,3 +403,51 @@ def test_scoreboard_ignores_take_profit_price_checks() -> None:
              "action": "SOLD @98c: take profit"}]  # fmt: skip
     b = ai_scoreboard(rows)
     assert b["calls"] == 1 and b["settled"] == 1 and b["ai_right_pct"] == 100.0
+
+
+def test_price_moved_while_claude_was_thinking_takes_a_fresh_look(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dec 20, 5:20 PM: Claude said Down when Down cost 59c, but by the time it answered
+    Bitcoin had bounced and Down cost 38c. Don't buy on a stale read; look again."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.mode = "live"
+    eng.ws = eng.ws.model_copy(update={"sure_live_categories": ["AI analyst"]})
+    eng.client.m15 = _market(yb=41, ya=43)  # snapshot: Down 59c
+    book = {"yes": [[60, 100]], "no": [[38, 100]]}  # live: Down 40c
+
+    async def get_orderbook(ticker: str) -> dict[str, Any]:
+        return book
+
+    eng.client.get_orderbook = get_orderbook  # type: ignore[attr-defined]
+    http = FlipHttp([44, 44, 44, 44])  # Claude keeps saying 56% Down
+    asyncio.run(eng.ai_cycle(http))
+    assert eng.client.sent == []
+    assert "taking a fresh look" in list(eng.datalog.rows("ai"))[0]["action"]
+    # next cycle (15 s later): fresh look right away, prices now match -> buys
+    eng.client.m15 = _market(yb=60, ya=62)  # Down 40c
+    eng.now_fn = lambda: NOW + timedelta(seconds=15)
+    asyncio.run(eng.ai_cycle(http))
+    rows = list(eng.datalog.rows("ai"))
+    assert len(http.prompts) == 2 and rows[-1]["step"] == "fresh look"
+    assert eng.client.sent and eng.client.sent[0].side is Side.NO
+    assert eng.client.sent[0].no_price == 43  # 40 + 3
+
+
+def test_at_most_two_fresh_looks_per_market(tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.client.m15 = _market(yb=41, ya=43)  # snapshot keeps saying Down 59c
+
+    async def get_orderbook(ticker: str) -> dict[str, Any]:
+        return {"yes": [[60, 100]], "no": [[38, 100]]}  # live keeps saying Down 40c
+
+    eng.client.get_orderbook = get_orderbook  # type: ignore[attr-defined]
+    http = FlipHttp([44])
+    for i in range(6):
+        eng.now_fn = lambda i=i: NOW + timedelta(seconds=15 * i)
+        asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 3 and eng.ledger.signed_positions() == {}
+    assert "fresh look" not in list(eng.datalog.rows("ai"))[-1]["action"]
