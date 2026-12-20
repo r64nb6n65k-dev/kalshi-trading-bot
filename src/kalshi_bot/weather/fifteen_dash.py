@@ -307,6 +307,26 @@ def chart_moods(engine: WeatherEngine, now: datetime) -> list[dict[str, Any]]:
     return out
 
 
+def held_now(engine: WeatherEngine) -> dict[str, tuple[int, int]]:
+    """15-minute contracts held right now: ticker -> (signed count, cost in cents).
+
+    Paper trades live in the paper ledger. Live ones don't: they come from
+    Kalshi's own positions, plus a buy so new Kalshi's list doesn't show it yet.
+    """
+    if engine.mode != "live":
+        return {t: (p.count, p.cost_cents) for t, p in engine.ledger.positions.items()
+                if is_fifteen(t)}  # fmt: skip
+    out = {
+        p["ticker"]: (p["count"], p["cost_cents"])
+        for p in (engine.live_account or {}).get("positions", []) if is_fifteen(p["ticker"])
+    }  # fmt: skip
+    for t, plan in list(engine.fifteen_plans.items()):
+        if plan.count > 0 and plan.side is not None and t not in out:
+            sign = 1 if plan.side.value == "yes" else -1
+            out[t] = (sign * plan.count, plan.entry * plan.count)
+    return out
+
+
 def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     from kalshi_bot.weather.dashboard import recent_rows
 
@@ -314,7 +334,7 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     rows = recent_rows(
         engine.datalog.dir, {"order", "settle", "stopcheck", "path", "comeback"}, max_files=10_000
     )
-    held = {t: p for t, p in engine.ledger.positions.items() if is_fifteen(t)}
+    held = held_now(engine)
     trades = build_trades(rows, set(held), engine.ws.fee_rate)
     today = now.astimezone(SHOW_TZ).date().isoformat()
     todays = [
@@ -323,15 +343,15 @@ def build_fifteen_data(engine: WeatherEngine) -> dict[str, Any]:
     ]  # fmt: skip
     plans = engine.fifteen_plans
     open_bets = []
-    for ticker, pos in held.items():
+    for ticker, (count, cost) in held.items():
         p = plans.get(ticker)
         end = p.close_time if p else window_end(ticker)
         left = None if end is None else (end - now).total_seconds() / 60
         open_bets.append({
             "ticker": ticker, "name": market_name(ticker), "ends": _clock(end),
-            "side": side_label(ticker, "yes" if pos.count > 0 else "no"),
-            "count": abs(pos.count), "paid": round(pos.cost_cents / abs(pos.count)),
-            "cost_cents": pos.cost_cents,
+            "side": side_label(ticker, "yes" if count > 0 else "no"),
+            "count": abs(count), "paid": round(cost / abs(count)),
+            "cost_cents": cost,
             "method": {"dip": "25¢", "late": "95¢", "scalp": "Scalp", "momo": "Momentum",
                        "pullback": "Trend dip", "underdog": "Underdog"}.get(p.leg, "")
             if p and p.leg else "",  # fmt: skip

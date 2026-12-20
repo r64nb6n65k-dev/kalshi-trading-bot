@@ -113,7 +113,8 @@ def test_momentum_entry_and_exits() -> None:
 
 def test_engine_scalps_twice_in_one_market(tmp_path: Path) -> None:
     eng = _eng15(tmp_path)
-    eng.ws = WeatherSettings(scalp=True)  # setups on (scalp is off by default), old methods off
+    # Setups on (scalp is off by default), old methods off; the default is one trade.
+    eng.ws = WeatherSettings(scalp=True, setup_max_trades=3)
     seq = [50, 70, 50, 72, 48, 70]
 
     def run(minute: float, yb: int, ya: int) -> None:
@@ -138,7 +139,7 @@ def test_engine_scalps_twice_in_one_market(tmp_path: Path) -> None:
             run(4.7 + k * 0.1, 90 - p.entry, 92 - p.entry)
         else:
             run(4.7 + k * 0.1, 70, 72)
-    assert p.trades == WS.setup_max_trades and p.done  # capped at 3 trades per market
+    assert p.trades == eng.ws.setup_max_trades and p.done  # capped at 3 trades per market
     from kalshi_bot.weather.dashboard import recent_rows
 
     paths = recent_rows(eng.datalog.dir, {"path"})
