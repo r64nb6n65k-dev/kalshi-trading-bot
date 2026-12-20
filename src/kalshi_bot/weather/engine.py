@@ -1555,6 +1555,10 @@ class WeatherEngine:
             st["error"] = "Add ANTHROPIC_API_KEY in Railway Variables to turn the AI on."
             return
         await self._ai_results()
+        if self._sure_open is None:
+            self._sure_open = self._sure_rebuild()
+        if not self.ws.sure:  # the sure-bet loop normally settles bets; do it here instead
+            await self._sure_settle()
         for asset in self.ws.ai_markets:
             try:
                 ms = await self.client.get_markets(series_ticker=f"KX{asset}15M", status="open")
@@ -1627,6 +1631,8 @@ class WeatherEngine:
             sure = p_up if lean > 0 else 100 - p_up
             if not price or price > self.ws.ai_max_price:
                 return
+            if self.ws.ai_pay_up_to_confidence and price > sure:
+                return  # e.g. Claude 62% sure but it costs 76c: a loser by Claude's own read
             pick = (side, price, f"Claude picks {'Up' if lean > 0 else 'Down'} ({sure:.0f}%), "
                                  f"costs {price}c")  # fmt: skip
         elif up_ask and p_up - up_ask >= edge:

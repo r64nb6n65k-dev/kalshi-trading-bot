@@ -241,3 +241,26 @@ def test_keeps_watching_and_exits_when_the_read_flips(tmp_path: Path,
     eng.now_fn = lambda: t + timedelta(minutes=8)
     asyncio.run(eng.ai_cycle(FakeHttp(20)))
     assert not eng.ledger.signed_positions()
+
+
+def test_ai_bets_settle_with_sure_bets_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"sure": False})
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))  # Up at 60c
+    assert eng.ledger.signed_positions()
+    eng.client.results = {"KXBTC15M-26DEC201345-45": "no"}
+    eng.client.m15 = _market(mins_left=-1)  # market over
+    eng.now_fn = lambda: NOW + timedelta(minutes=9)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))
+    s = list(eng.datalog.rows("settle"))
+    assert s and s[0]["result"] == "no" and s[0]["pnl"] == -600
+
+
+def test_never_pays_more_than_claudes_confidence(tmp_path: Path,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.client.m15 = _market(yb=24, ya=26)  # Down costs 76c
+    asyncio.run(eng.ai_cycle(FakeHttp(38)))  # Claude 62% Down
+    assert eng.ledger.signed_positions() == {}
