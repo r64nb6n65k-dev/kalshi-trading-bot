@@ -183,10 +183,6 @@ class WeatherSettings(BaseModel):
         "this often and the bot sells if its read flips.",
     )
     ai_exit_on_flip: bool = Field(default=True, description="Sell when Claude's read flips.")
-    ai_pay_up_to_confidence: bool = Field(
-        default=True, description="Never pay more cents than Claude's % for its pick "
-        "(62% sure -> at most 62c).",
-    )
     ai_max_price: int = Field(
         default=90, ge=1, le=99, description="Don't pay more than this for Claude's pick."
     )

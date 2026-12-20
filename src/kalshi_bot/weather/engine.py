@@ -1631,8 +1631,6 @@ class WeatherEngine:
             sure = p_up if lean > 0 else 100 - p_up
             if not price or price > self.ws.ai_max_price:
                 return
-            if self.ws.ai_pay_up_to_confidence and price > sure:
-                return  # e.g. Claude 62% sure but it costs 76c: a loser by Claude's own read
             pick = (side, price, f"Claude picks {'Up' if lean > 0 else 'Down'} ({sure:.0f}%), "
                                  f"costs {price}c")  # fmt: skip
         elif up_ask and p_up - up_ask >= edge:
