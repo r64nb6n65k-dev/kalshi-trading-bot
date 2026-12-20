@@ -234,6 +234,9 @@ class WeatherEngine:
         self._sweep: list[Market] = []
         self._sweep_at = -1e9
         self._event_bets: dict[str, int] = {}
+        self.ai_status: dict[str, Any] = {}
+        self._ai_done: set[tuple[str, float]] = set()  # (ticker, checkpoint)
+        self._ai_tickers: dict[str, str] = {}  # tickers Claude called -> asset
         self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
@@ -1365,7 +1368,8 @@ class WeatherEngine:
         for o in self.datalog.rows("order"):
             t = str(o.get("ticker"))
             n = int(o.get("filled") or 0)
-            if o.get("kind") == "sure" and o.get("action") == "buy" and n and t not in settled:
+            if o.get("kind") in ("sure", "ai") and o.get("action") == "buy" and n \
+                    and t not in settled:
                 out[t] = (str(o.get("mode")), Side(str(o.get("side"))), n,
                           n * int(o.get("fill_price") or 0))  # fmt: skip
         return out
@@ -1527,6 +1531,128 @@ class WeatherEngine:
             self._sure_open[m.ticker] = ("live" if live else "paper", d.order.side, filled,
                                          filled * price)  # fmt: skip
             self.sure_status["bets"] = self.sure_status.get("bets", 0) + 1
+
+    # ------------------------------------------------------------------
+    # AI chart analyst (analyst.py)
+    # ------------------------------------------------------------------
+    def _ai_spent_today(self, now: datetime) -> float:
+        day = now.date().isoformat()
+        return sum(float(r.get("cost_cents") or 0) for r in self.datalog.rows("ai")
+                   if str(r.get("t", "")).startswith(day))  # fmt: skip
+
+    async def ai_cycle(self, http: Any) -> None:
+        import os
+
+        from kalshi_bot.weather import analyst
+
+        now = self.now_fn()
+        st = self.ai_status
+        st["checked_at"] = now.isoformat(timespec="seconds")
+        key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        if not key:
+            st["error"] = "Add ANTHROPIC_API_KEY in Railway Variables to turn the AI on."
+            return
+        await self._ai_results()
+        for asset in self.ws.ai_markets:
+            try:
+                ms = await self.client.get_markets(series_ticker=f"KX{asset}15M", status="open")
+            except Exception as exc:  # noqa: BLE001
+                st["error"] = f"Kalshi: {exc}"[:200]
+                continue
+            live = [m for m in ms if ends_at(m) and m.floor_strike]
+            if not live:
+                continue
+            m = min(live, key=lambda x: ends_at(x) or now)
+            secs = ((ends_at(m) or now) - now).total_seconds()
+            due = [c for c in self.ws.ai_check_minutes_left
+                   if secs <= c * 60 and (m.ticker, c) not in self._ai_done]  # fmt: skip
+            if not due or secs < 30:
+                continue
+            for c in due:
+                self._ai_done.add((m.ticker, c))
+            spent = self._ai_spent_today(now)
+            if spent >= self.ws.ai_daily_budget_cents:
+                st["error"] = f"Daily AI budget used (${spent / 100:.2f}); back tomorrow."
+                continue
+            up_ask = m.yes_ask or None
+            down_ask = (100 - m.yes_bid) if m.yes_bid else None
+            try:
+                charts = await analyst.gather(http, asset, now)
+                prompt = analyst.build_prompt(charts, now, float(m.floor_strike or 0), secs,
+                                              up_ask, down_ask)  # fmt: skip
+                call = await analyst.ask_claude(http, key, self.ws.ai_model, prompt)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("AI analyst failed: %s", exc)
+                st["error"] = f"{exc}"[:200]
+                continue
+            st["error"] = None
+            self._ai_tickers[m.ticker] = asset
+            row = {"ticker": m.ticker, "asset": asset, "mins_left": round(secs / 60, 1),
+                   "price": round(charts.price, 2), "target": m.floor_strike,
+                   "p_up": call.p_up, "up_ask": up_ask, "down_ask": down_ask,
+                   "call": call.call, "key_levels": call.key_levels,
+                   "reasoning": call.reasoning, "cost_cents": round(call.cost_cents, 2)}
+            self.datalog.write("ai", **row)
+            st["last"] = row
+            logger.warning("AI %s %.0f%% up (Kalshi Up %sc): %s", m.ticker, call.p_up, up_ask,
+                           call.reasoning[:160])  # fmt: skip
+            await self._ai_bet(m, call.p_up, up_ask, down_ask)
+
+    async def _ai_bet(self, m: Market, p_up: float, up_ask: int | None,
+                      down_ask: int | None) -> None:  # fmt: skip
+        """Paper bet (10 contracts) when Claude and Kalshi disagree enough; one per market."""
+        if self._sure_open is None:
+            self._sure_open = self._sure_rebuild()
+        if m.ticker in self._sure_open:
+            return
+        edge = self.ws.ai_edge_cents
+        pick = None
+        if up_ask and p_up - up_ask >= edge:
+            pick = (Side.YES, up_ask, f"Claude {p_up:.0f}% Up vs Kalshi {up_ask}c")
+        elif down_ask and (100 - p_up) - down_ask >= edge:
+            pick = (Side.NO, down_ask, f"Claude {100 - p_up:.0f}% Down vs Kalshi {down_ask}c")
+        if pick is None:
+            return
+        side, price, why = pick
+        d = Decision(
+            order=OrderRequest(
+                ticker=m.ticker, action=Action.BUY, side=side, count=self.ws.sure_contracts,
+                type=OrderType.LIMIT, yes_price=price if side is Side.YES else None,
+                no_price=price if side is Side.NO else None,
+                time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL, exchange_index=m.exchange_index,
+            ),  # fmt: skip
+            reason=f"AI bet [AI analyst]: {why}", kind="ai", p_model=p_up / 100,
+            p_used=p_up / 100, edge=None, price=price,
+        )
+        live = self.mode == "live" and "AI analyst" in self.ws.sure_live_categories
+        positions, _, _ = await self._account()
+        await self._sure_place(d, positions, m, live)
+
+    async def _ai_results(self) -> None:
+        """Record how each market Claude called finished (for the scoreboard)."""
+        if not self._ai_tickers:
+            done = {str(r.get("ticker")) for r in self.datalog.rows("ai_result")}
+            self._ai_tickers = {str(r["ticker"]): str(r.get("asset")) for r in
+                                self.datalog.rows("ai") if str(r.get("ticker")) not in done}
+        for t in list(self._ai_tickers):
+            try:
+                m = await self.client.get_market(t)
+            except Exception:  # noqa: BLE001
+                continue
+            if m.result in ("yes", "no"):
+                self.datalog.write("ai_result", ticker=t, result=m.result)
+                del self._ai_tickers[t]
+
+    async def _ai_loop(self) -> None:
+        import httpx
+
+        async with httpx.AsyncClient(follow_redirects=True) as http:
+            while self._running:
+                try:
+                    await self.ai_cycle(http)
+                except Exception:
+                    logger.exception("AI analyst cycle failed; continuing")
+                await asyncio.sleep(15)
 
     async def _sure_loop(self) -> None:
         while self._running:
@@ -2324,6 +2450,9 @@ class WeatherEngine:
         sure_task: asyncio.Task[None] | None = None
         if self.ws.sure:
             sure_task = asyncio.create_task(self._sure_loop(), name="sure")
+        ai_task: asyncio.Task[None] | None = None
+        if self.ws.ai:
+            ai_task = asyncio.create_task(self._ai_loop(), name="ai")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
@@ -2349,7 +2478,7 @@ class WeatherEngine:
                 await asyncio.sleep(self.ws.poll_interval)
         finally:
             self._running = False
-            for task in (fast_task, fifteen_task, lag_task, sure_task):
+            for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

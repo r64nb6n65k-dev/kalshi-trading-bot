@@ -27,12 +27,26 @@ from kalshi_bot.weather.fifteen_dash import PAGE, build_fifteen_data
 from kalshi_bot.weather.prices import CRYPTO, INDEXES, asset_for
 from kalshi_bot.weather.separation import checkpoint_rows
 from kalshi_bot.weather.sports import league_for
+from kalshi_bot.weather.analyst import ai_scoreboard
 from kalshi_bot.weather.sure import sure_scoreboard
 
 if TYPE_CHECKING:
     from kalshi_bot.weather.engine import WeatherEngine
 
 logger = get_logger(__name__)
+
+
+def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
+    rows = recent_rows(engine.datalog.dir, {"ai", "ai_result"}, max_files=10_000)
+    results = {str(r["ticker"]): r["result"] for r in rows if r.get("type") == "ai_result"}
+    calls = [{**r, "result": results.get(str(r.get("ticker")))} for r in rows
+             if r.get("type") == "ai"]  # fmt: skip
+    calls.sort(key=lambda r: str(r.get("t", "")), reverse=True)
+    day = datetime.now(UTC).date().isoformat()
+    spent = sum(float(r.get("cost_cents") or 0) for r in calls if str(r.get("t", "")).startswith(day))
+    return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
+            "ai_board": ai_scoreboard(calls), "ai_spent_cents": round(spent, 1),
+            "ai_budget_cents": engine.ws.ai_daily_budget_cents}
 
 
 def recent_rows(log_dir: Path, types: set[str], max_files: int = 45) -> list[dict[str, Any]]:
@@ -204,6 +218,7 @@ def build_data(engine: WeatherEngine) -> dict[str, Any]:
         "fifteen_status": engine.fifteen_status,
         "sure_status": engine.sure_status,
         "universe": engine.universe,
+        **_ai_data(engine),
         "sure_live": engine.ws.sure_live_categories,
         "sure_board": sure_scoreboard(
             recent_rows(engine.datalog.dir, {"order"}, max_files=10_000),
@@ -280,6 +295,9 @@ a{color:var(--link)}.scroll{overflow-x:auto}.empty{color:var(--dim);font-size:14
 <div class=sub id=status>Loading…</div><div id=err></div>
 <h2>Sure bets — every category</h2><div class=sub>10 contracts a bet, held to the end.
 📝 = paper (no real money) until that category proves itself.</div><div id=sure></div>
+<h2>AI chart analyst</h2><div class=sub>Claude studies the 1-min, 15-min, 1-hour and
+4-hour charts (levels, volume, VWAP) for each Bitcoin 15-minute market and says how likely Up
+is. Paper bets only when it disagrees with Kalshi's price by 10¢+.</div><div id=ai></div>
 <div id=health></div>
 <h2>Money</h2><div class=g id=money></div>
 <h2>Results</h2><div class=g id=stats></div>
@@ -354,6 +372,18 @@ card('Open bets (mark)',sgn(a.unrealized_cents),cls(a.unrealized_cents))+
 card('Cash available',usd(a.bankroll_cents))+card('In open bets',usd(a.open_cost_cents))+
 card('Fees paid',usd(a.fees_cents));}
 const us=d.sure_status||{},ub=d.sure_board||[];
+const as=d.ai_status||{},ab=d.ai_board||{},ac=d.ai_calls||[];
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+$('ai').innerHTML=!d.ai_on?'<div class=s>Off.</div>':
+(as.error?`<div class=s>⚠️ ${esc(as.error)}</div>`:'')+
+`<div class=s>Spent today: $${((d.ai_spent_cents||0)/100).toFixed(2)} of $${((d.ai_budget_cents||0)/100).toFixed(2)}`+
+` · ${ab.calls||0} calls, ${ab.settled||0} settled`+(ab.ai_error!=null?` · Claude right ${ab.ai_right_pct}%`+
+` · score Claude ${ab.ai_error} vs Kalshi ${ab.kalshi_error} (lower wins) → ${ab.ai_beats_kalshi?
+'<b>Claude is beating Kalshi</b>':'Kalshi’s price is still better'}`:'')+'</div>'+
+ac.map(r=>`<div class=card style="margin:6px 0"><div><b>${esc(r.ticker)}</b> · ${r.mins_left} min left · `+
+`price ${r.price} vs target ${r.target}</div><div>Claude: <b>${Math.round(r.p_up)}% Up</b> (${esc(r.call)}) · `+
+`Kalshi Up ${r.up_ask??'-'}¢ / Down ${r.down_ask??'-'}¢`+(r.result?` · finished <b>${r.result==='yes'?'UP':'DOWN'}</b> `+
+`${(r.p_up>=50)===(r.result==='yes')?'✅':'❌'}`:'')+`</div><div class=s>${esc(r.reasoning)}</div></div>`).join('');
 const uv=d.universe||{};
 const uline=uv.checked_at?`<div class=s>Watching all of Kalshi: ${uv.events} open events`+
 (uv.markets?` (${uv.markets} markets)`:'')+' · '+Object.entries(uv.categories||{})

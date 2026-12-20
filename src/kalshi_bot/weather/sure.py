@@ -127,7 +127,8 @@ def sure_scoreboard(orders: list[dict[str, Any]], settles: list[dict[str, Any]],
     cat: dict[str, str] = {}
     rows: dict[tuple[str, str], dict[str, Any]] = {}
     for o in orders:
-        if o.get("kind") != "sure" or o.get("action") != "buy" or not int(o.get("filled") or 0):
+        if o.get("kind") not in ("sure", "ai") or o.get("action") != "buy" \
+                or not int(o.get("filled") or 0):
             continue
         reason = str(o.get("reason", ""))
         c = reason[reason.find("[") + 1: reason.find("]")] if "[" in reason else "Other"
@@ -139,7 +140,7 @@ def sure_scoreboard(orders: list[dict[str, Any]], settles: list[dict[str, Any]],
         r["open"] += 1
         r["pnl_cents"] -= fee_cents(int(o.get("fill_price") or 0), int(o["filled"]), fee_rate)
     modes = {str(o["ticker"]): str(o.get("mode", "paper")) for o in orders
-             if o.get("kind") == "sure"}  # fmt: skip
+             if o.get("kind") in ("sure", "ai")}  # fmt: skip
     for s in settles:
         t = str(s.get("ticker", ""))
         if t not in cat:

@@ -161,6 +161,22 @@ class WeatherSettings(BaseModel):
         default=3_000, gt=0, description="Stop new real-money bets after losing this today."
     )
 
+    # --- AI chart analyst (analyst.py) -------------------------------------
+    ai: bool = Field(default=True, description="Claude studies the charts (needs "
+                     "ANTHROPIC_API_KEY in Railway).")
+    ai_markets: list[str] = Field(default_factory=lambda: ["BTC"])
+    ai_model: str = Field(default="claude-opus-5-5", description="Claude model to use.")
+    ai_check_minutes_left: list[float] = Field(
+        default_factory=lambda: [12.0, 8.0, 4.0],
+        description="Study the charts when this many minutes are left in each market.",
+    )
+    ai_edge_cents: int = Field(
+        default=10, ge=1, description="Paper-bet only when Claude and Kalshi differ this much."
+    )
+    ai_daily_budget_cents: int = Field(
+        default=1_000, ge=0, description="Most to spend on Claude calls per day (rough)."
+    )
+
     # --- the 15-minute plan (fifteen.py) ---------------------------------
     fifteen: bool = Field(default=False, description="The 15-minute plan (off: lost money live).")
     fifteen_poll_seconds: float = Field(default=3.0, gt=0)
