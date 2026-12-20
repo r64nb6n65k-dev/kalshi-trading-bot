@@ -37,6 +37,16 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _safe_ai_data(engine: WeatherEngine) -> dict[str, Any]:
+    """Never let one odd log row take the whole dashboard down."""
+    try:
+        return _ai_data(engine)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("AI dashboard data failed")
+        return {"ai_on": engine.ws.ai, "ai_status": {**engine.ai_status,
+                "error": f"Dashboard data problem: {exc}"[:200]}}  # fmt: skip
+
+
 def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
     rows = recent_rows(engine.datalog.dir, {"ai", "ai_result"}, max_files=10_000)
     results = {str(r["ticker"]): r["result"] for r in rows if r.get("type") == "ai_result"}
@@ -223,7 +233,7 @@ def build_data(engine: WeatherEngine) -> dict[str, Any]:
         "fifteen_status": engine.fifteen_status,
         "sure_status": engine.sure_status,
         "universe": engine.universe,
-        **_ai_data(engine),
+        **_safe_ai_data(engine),
         "sure_live": engine.ws.sure_live_categories,
         "sure_board": sure_scoreboard(
             recent_rows(engine.datalog.dir, {"order"}, max_files=10_000),
