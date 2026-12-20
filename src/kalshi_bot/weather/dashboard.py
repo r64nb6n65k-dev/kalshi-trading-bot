@@ -297,7 +297,7 @@ a{color:var(--link)}.scroll{overflow-x:auto}.empty{color:var(--dim);font-size:14
 📝 = paper (no real money) until that category proves itself.</div><div id=sure></div>
 <h2>AI chart analyst</h2><div class=sub>Claude studies the 1-min, 15-min, 1-hour and
 4-hour charts (levels, volume, VWAP) for each Bitcoin 15-minute market and says how likely Up
-is. Paper bets only when it disagrees with Kalshi's price by 10¢+.</div><div id=ai></div>
+is, then paper-bets 10 contracts on the side it picks (skips coin flips and picks over 90¢).</div><div id=ai></div>
 <div id=health></div>
 <h2>Money</h2><div class=g id=money></div>
 <h2>Results</h2><div class=g id=stats></div>

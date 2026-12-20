@@ -1607,7 +1607,17 @@ class WeatherEngine:
             return
         edge = self.ws.ai_edge_cents
         pick = None
-        if up_ask and p_up - up_ask >= edge:
+        if self.ws.ai_follow:
+            lean = p_up - 50
+            if abs(lean) < max(self.ws.ai_min_lean, 0.01):
+                return  # Claude has no real read
+            side, price = (Side.YES, up_ask) if lean > 0 else (Side.NO, down_ask)
+            sure = p_up if lean > 0 else 100 - p_up
+            if not price or price > self.ws.ai_max_price:
+                return
+            pick = (side, price, f"Claude picks {'Up' if lean > 0 else 'Down'} ({sure:.0f}%), "
+                                 f"costs {price}c")  # fmt: skip
+        elif up_ask and p_up - up_ask >= edge:
             pick = (Side.YES, up_ask, f"Claude {p_up:.0f}% Up vs Kalshi {up_ask}c")
         elif down_ask and (100 - p_up) - down_ask >= edge:
             pick = (Side.NO, down_ask, f"Claude {100 - p_up:.0f}% Down vs Kalshi {down_ask}c")
