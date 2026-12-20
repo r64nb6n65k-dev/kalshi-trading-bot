@@ -395,3 +395,11 @@ def test_take_profit_at_98(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert s["result"] == "sold" and s["pnl"] == 980 - 600 - 2
     acts = [r["action"] for r in eng.datalog.rows("ai")]
     assert acts[-1] == "SOLD @98c: take profit"
+
+
+def test_scoreboard_ignores_take_profit_price_checks() -> None:
+    rows = [{"p_up": 70, "up_ask": 60, "result": "yes"},
+            {"step": "price check", "up_ask": 99, "result": "yes",
+             "action": "SOLD @98c: take profit"}]  # fmt: skip
+    b = ai_scoreboard(rows)
+    assert b["calls"] == 1 and b["settled"] == 1 and b["ai_right_pct"] == 100.0

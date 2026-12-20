@@ -251,6 +251,7 @@ async def ask_claude(http: Any, api_key: str, model: str, prompt: str) -> Call:
 
 def ai_scoreboard(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Was Claude more right than Kalshi's price? (Brier score: lower is better.)"""
+    rows = [r for r in rows if r.get("p_up") is not None]  # Claude calls only
     done = [r for r in rows if r.get("result") in ("yes", "no") and r.get("up_ask")]
     out: dict[str, Any] = {"calls": len(rows), "settled": len(done)}
     if not done:
