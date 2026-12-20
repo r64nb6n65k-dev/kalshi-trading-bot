@@ -1383,7 +1383,11 @@ class WeatherEngine:
                     pos = self.ledger.positions.get(m.ticker)
                     plan.side = Side.YES if held > 0 else Side.NO
                     plan.count = plan.bought = abs(held)
-                    plan.entry = round(pos.cost_cents / abs(held)) if pos else 50
+                    cost = pos.cost_cents if pos else next(
+                        (p["cost_cents"] for p in (self.live_account or {}).get("positions", [])
+                         if p["ticker"] == m.ticker), 0)  # fmt: skip
+                    # Live: what Kalshi says we paid. Target and bail both hang on it.
+                    plan.entry = round(cost / abs(held)) or 50
                     if self.ws.fifteen_dip or self.ws.fifteen_late:
                         plan.leg = "dip" if plan.entry < 50 else "late"
                     else:  # the setups (a deploy restarts the bot mid-market)
@@ -1396,6 +1400,11 @@ class WeatherEngine:
                         plan.pullbacks = 1 if plan.leg == "pullback" else 0
                     if self.mode == "live" and self.ws.resting_take_profit:
                         await self._adopt_take_profit(plan, m)
+                elif (self.mode == "live" and (now - plan.open_time).total_seconds() > 10
+                        and await self._already_traded(m.ticker)):  # fmt: skip
+                    # Restarted after this market's trade was closed: don't count from zero.
+                    plan.trades, plan.done = self.ws.setup_max_trades, True
+                    plan.note = "already traded this market"
                 self.fifteen_plans[m.ticker] = plan
             status["markets"] += 1
             if self.ws.lagwatch and (m.ticker.split("-")[0].upper().removeprefix("KX")
@@ -1885,6 +1894,18 @@ class WeatherEngine:
             filled=filled, fill_price=price, p_model=None, p_used=None, edge=None,
             reason=f"safety: closed a position the bot didn't mean to hold ({n} {side.value})",
         )  # fmt: skip
+
+    async def _already_traded(self, ticker: str) -> bool:
+        """Did any order of ours fill here? If Kalshi can't say, assume yes (sit out)."""
+        series = ticker.split("-")[0].upper().removeprefix("KX").removesuffix("15M")
+        if self.ws.setup_markets and series not in self.ws.setup_markets:
+            return False  # never traded anyway: save the request
+        try:
+            orders = await self.client.get_orders(ticker=ticker)
+        except Exception as exc:
+            logger.warning("order history lookup %s failed, sitting it out: %s", ticker, exc)
+            return True
+        return any(o.fill_count > 0 for o in orders)
 
     async def _adopt_take_profit(self, plan: Plan, m: Market) -> None:
         """After a restart, keep using a take-profit order that is still resting."""

@@ -171,7 +171,12 @@ class WeatherSettings(BaseModel):
     fifteen_record_seconds: float = Field(default=900.0, ge=0)  # whole 15 minutes
     fifteen_late: bool = Field(default=False, description="The 95c method (replaced by momentum).")
     # --- the owner's two setups (setups.py) ---------------------------------
-    setup_max_trades: int = Field(default=3, ge=1, description="Trades per market, max.")
+    setup_max_trades: int = Field(
+        default=1,
+        ge=1,
+        description="Trades per market, max, all setups together (owner, Dec 19: once. BTC 8:30 PM "
+        "made $10 on the underdog, then bought back in 23 s later and lost $28).",
+    )
     setup_markets: list[str] = Field(
         default=["BTC", "ETH"],
         description="Series (without KX/15M) the setups trade. Bitcoin and Ethereum only: they "
