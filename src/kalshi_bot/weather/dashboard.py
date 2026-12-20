@@ -354,7 +354,7 @@ const fline=fs.checked_at?`<div class=s>15-min plan: ${fs.markets} markets · ${
 const extra=fline+pline+sline;
 const strat={live:'bet only decided outcomes',simple:'bet the NWS forecast',
 model:'model'}[d.strategy]||d.strategy;
-const stratName=d.weather_on===false?'15-minute plan only':strat;
+const stratName=d.weather_on===false?(d.ai_on?'AI chart analyst only':'15-minute plan only'):strat;
 $('health').innerHTML=extra+`<div class=sub>Strategy: ${stratName} · Memory: ${
 st.persistent?'✅ saved on Railway volume':
 '⚠️ NOT on a volume, so it resets on every update'}</div><div class=sub>Settlement check: ${
@@ -525,7 +525,8 @@ class _Handler(BaseHTTPRequestHandler):
                     "application/json",
                 )
             if path in ("/", "/index.html"):
-                page = HTML if self.engine.ws.weather else PAGE
+                ws = self.engine.ws
+                page = HTML if (ws.weather or ws.sure or ws.ai) else PAGE
                 return self._send(page.encode(), "text/html; charset=utf-8")
             if path == "/classic":
                 return self._send(HTML.encode(), "text/html; charset=utf-8")

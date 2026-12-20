@@ -111,8 +111,8 @@ class WeatherSettings(BaseModel):
     )
 
     # --- Beyond weather (same "already decided" idea) ----------------------------
-    weather: bool = Field(default=True, description="Weather markets already decided by readings.")
-    sports: bool = Field(default=True, description="Game-winner markets for games already over.")
+    weather: bool = Field(default=False, description="Weather markets already decided by readings.")
+    sports: bool = Field(default=False, description="Game-winner markets for games already over.")
     prices: bool = Field(
         default=False, description="Crypto/commodity/index markets decided by price near close."
     )
@@ -123,7 +123,7 @@ class WeatherSettings(BaseModel):
         default=900.0, gt=0, description="Only judge price markets this close to their close."
     )
     # --- Sure bets: every market, every category (sure.py) --------------------
-    sure: bool = Field(default=True, description="Scan every open market in every category.")
+    sure: bool = Field(default=False, description="Scan every open market in every category.")
     sure_contracts: int = Field(default=10, gt=0, description="Contracts per bet (all sure bets).")
     sure_min_price: int = Field(default=93, ge=50, le=99)
     sure_max_price: int = Field(
@@ -181,7 +181,7 @@ class WeatherSettings(BaseModel):
     fifteen: bool = Field(default=False, description="The 15-minute plan (off: lost money live).")
     fifteen_poll_seconds: float = Field(default=3.0, gt=0)
     lagwatch: bool = Field(
-        default=True,
+        default=False,
         description="Log only: several times a second, when Bitcoin's fair value for the "
         "current 15-min market moves, read Kalshi's live order book and log fair vs the real "
         "asks (lagwatch.csv). Never trades.",
