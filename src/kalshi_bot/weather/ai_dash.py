@@ -123,7 +123,7 @@ const head=`<div class=mh><span>${win(m.ticker)}</span><span>${b?(p==null?'⏳ o
 (res?` · market finished <b>${res==='yes'?'UP':'DOWN'}</b>`:'')+(m.calls[0]?` · target ${m.calls[0].target}`:'')+`</div>`;
 const calls=m.calls.map(c=>{const act=c.action||'';const k=act.startsWith('bought')?'buy':act.startsWith('SOLD')?'sell':'';
 return `<div class=call><span class=tag>${esc(c.step||'check')}</span>${ct(c.t)} · ${c.mins_left} min left · BTC ${c.price}<br>`+
-`Claude: <b>${c.p_up>=50?Math.round(c.p_up)+'% Up':Math.round(100-c.p_up)+'% Down'}</b> · Kalshi Up ${c.up_ask??'-'}¢ / Down ${c.down_ask??'-'}¢<br>`+
+(c.p_up==null?'':`Claude: <b>${c.p_up>=50?Math.round(c.p_up)+'% Up':Math.round(100-c.p_up)+'% Down'}</b> · `)+`Kalshi Up ${c.up_ask??'-'}¢ / Down ${c.down_ask??'-'}¢<br>`+
 `<span class="act ${k}">→ ${esc(act||'')}</span><details><summary>Why</summary><div class=why>${esc(c.reasoning)}</div></details></div>`}).join('');
 return `<div class="m ${cls}">${head}${calls}</div>`}).join(''):'<div class=empty>No markets yet. Claude studies each Bitcoin market at 12, 8 and 4 minutes left.</div>';
 }catch(e){$('status').textContent="Dashboard can't reach the bot: "+e}}

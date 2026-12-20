@@ -170,7 +170,7 @@ def test_down_bet_and_daily_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 def test_defaults() -> None:
     ws = WeatherSettings()
-    assert ws.ai and ws.ai_markets == ["BTC"] and ws.ai_check_minutes_left == [12.0, 8.0, 4.0]
+    assert ws.ai and ws.ai_markets == ["BTC"] and ws.ai_check_minutes_left == [10.0, 7.0, 4.0]
     assert "AI analyst" not in ws.sure_live_categories  # paper until it proves itself
     assert Side.YES  # keep import used
     assert json.dumps(ws.ai_edge_cents) == "10"
@@ -219,7 +219,7 @@ def test_keeps_watching_and_exits_when_the_read_flips(tmp_path: Path,
     eng = _eng(tmp_path)
     eng.client.m15 = _market(mins_left=7.5, yb=58, ya=60)
     http = FlipHttp([70, 66, 35])  # Up, still Up, then flips to Down
-    t = NOW - timedelta(minutes=4)  # 11.5 min left
+    t = NOW - timedelta(minutes=2)  # 9.5 min left
     eng.now_fn = lambda: t
     asyncio.run(eng.ai_cycle(http))
     assert eng.ledger.signed_positions() == {"KXBTC15M-26DEC201345-45": 10}
@@ -341,3 +341,57 @@ def test_full_day_simulation_trades_settles_and_dashboard_adds_up(
     s = view["summary"]
     assert (s["bets"], s["wins"], s["losses"], s["open"]) == (2, 1, 1, 0)
     assert s["pnl_cents"] == a["pnl_cents"] + b["pnl_cents"]
+
+
+def test_waits_for_the_first_5_minutes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.client.m15 = _market(mins_left=12.0)
+    http = FakeHttp(80)
+    asyncio.run(eng.ai_cycle(http))  # 12 min left: still in the first 5 minutes
+    assert http.prompts == [] and eng.ledger.signed_positions() == {}
+    eng.now_fn = lambda: NOW + timedelta(minutes=2, seconds=5)  # 9.9 min left
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 1 and eng.ledger.signed_positions()
+
+
+def test_live_buy_reads_the_order_book_and_allows_3c_so_it_fills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.mode = "live"
+    eng.ws = eng.ws.model_copy(update={"sure_live_categories": ["AI analyst"]})
+    eng.client.m15 = _market(yb=29, ya=31)  # snapshot: Down costs 71c
+
+    async def get_orderbook(ticker: str) -> dict[str, Any]:
+        return {"yes": [[27, 100]], "no": [[68, 100]]}  # moved: Down now 73c
+
+    eng.client.get_orderbook = get_orderbook  # type: ignore[attr-defined]
+    asyncio.run(eng.ai_cycle(FakeHttp(30)))  # Claude 70% Down
+    o = eng.client.sent[0]
+    assert o.side is Side.NO and o.no_price == 76 and o.count == 10  # 73 + 3
+    assert o.time_in_force.value == "immediate_or_cancel"
+    call = list(eng.datalog.rows("ai"))[0]
+    assert call["action"].startswith("bought Down @")
+
+
+def test_take_profit_at_98(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    http = FakeHttp(70)
+    asyncio.run(eng.ai_cycle(http))  # bought Up @60
+    assert eng.ledger.signed_positions()
+    eng.client.m15 = _market(yb=97, ya=99)
+    eng.now_fn = lambda: NOW + timedelta(seconds=15)
+    asyncio.run(eng.ai_cycle(http))
+    assert eng.ledger.signed_positions()  # 97c: not yet
+    eng.client.m15 = _market(yb=98, ya=99)
+    eng.now_fn = lambda: NOW + timedelta(seconds=30)
+    asyncio.run(eng.ai_cycle(http))
+    assert not eng.ledger.signed_positions()
+    assert len(http.prompts) == 1  # no Claude call needed to take profit
+    s = list(eng.datalog.rows("settle"))[0]
+    assert s["result"] == "sold" and s["pnl"] == 980 - 600 - 2
+    acts = [r["action"] for r in eng.datalog.rows("ai")]
+    assert acts[-1] == "SOLD @98c: take profit"
