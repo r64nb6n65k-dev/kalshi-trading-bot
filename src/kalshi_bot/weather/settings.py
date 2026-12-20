@@ -170,8 +170,25 @@ class WeatherSettings(BaseModel):
         default_factory=lambda: [12.0, 8.0, 4.0],
         description="Study the charts when this many minutes are left in each market.",
     )
+    ai_follow: bool = Field(
+        default=True, description="Bet the side Claude thinks will win, every market "
+        "(instead of only when it disagrees with Kalshi's price).",
+    )
+    ai_min_lean: float = Field(
+        default=5.0, ge=0, le=50, description="Skip when Claude is this close to 50/50 "
+        "(e.g. 5 = needs 55%+ one way).",
+    )
+    ai_monitor_seconds: float = Field(
+        default=120.0, gt=0, description="While holding a bet, Claude restudies the charts "
+        "this often and the bot sells if its read flips.",
+    )
+    ai_exit_on_flip: bool = Field(default=True, description="Sell when Claude's read flips.")
+    ai_max_price: int = Field(
+        default=90, ge=1, le=99, description="Don't pay more than this for Claude's pick."
+    )
     ai_edge_cents: int = Field(
-        default=10, ge=1, description="Paper-bet only when Claude and Kalshi differ this much."
+        default=10, ge=1, description="Edge mode (ai_follow off): bet only on this much "
+        "disagreement with Kalshi.",
     )
     ai_daily_budget_cents: int = Field(
         default=1_000, ge=0, description="Most to spend on Claude calls per day (rough)."

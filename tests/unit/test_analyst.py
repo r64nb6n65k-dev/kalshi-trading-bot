@@ -148,10 +148,11 @@ def test_claude_reads_all_timeframes_and_paper_bets_when_it_disagrees(
     assert s and s[0]["pnl"] == 400
 
 
-def test_no_bet_when_claude_agrees_with_kalshi(tmp_path: Path,
-                                               monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+def test_edge_mode_skips_when_claude_agrees_with_kalshi(tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     eng = _eng(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"ai_follow": False})
     asyncio.run(eng.ai_cycle(FakeHttp(63)))
     assert len(list(eng.datalog.rows("ai"))) == 1 and eng.ledger.signed_positions() == {}
 
@@ -173,3 +174,70 @@ def test_defaults() -> None:
     assert "AI analyst" not in ws.sure_live_categories  # paper until it proves itself
     assert Side.YES  # keep import used
     assert json.dumps(ws.ai_edge_cents) == "10"
+
+
+def test_follow_mode_bets_claudes_pick_every_market(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    asyncio.run(eng.ai_cycle(FakeHttp(63)))  # agrees-ish with Kalshi (Up 60c): still bets Up
+    assert eng.ledger.signed_positions() == {"KXBTC15M-26DEC201345-45": 10}
+    order = [o for o in eng.datalog.rows("order") if o.get("kind") == "ai"][0]
+    assert "Claude picks Up (63%)" in order["reason"]
+
+
+def test_follow_mode_waits_on_coin_flips_and_overpriced_picks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    asyncio.run(eng.ai_cycle(FakeHttp(52)))  # no real read
+    assert eng.ledger.signed_positions() == {}
+    eng.client.m15 = _market(yb=93, ya=95)  # later: Claude says Up but Up costs 95c
+    eng.now_fn = lambda: NOW + timedelta(minutes=4)
+    asyncio.run(eng.ai_cycle(FakeHttp(90)))
+    assert eng.ledger.signed_positions() == {}
+    assert len(list(eng.datalog.rows("ai"))) == 2
+
+
+class FlipHttp(FakeHttp):
+    """Claude's read changes over time."""
+
+    def __init__(self, reads: list[float]) -> None:
+        super().__init__(reads[0])
+        self.reads = reads
+
+    async def post(self, url: str, headers: dict[str, str], json: dict[str, Any],
+                   timeout: float) -> Resp:  # fmt: skip
+        self.p_up = self.reads[min(len(self.prompts), len(self.reads) - 1)]
+        return await super().post(url, headers, json, timeout)
+
+
+def test_keeps_watching_and_exits_when_the_read_flips(tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.client.m15 = _market(mins_left=7.5, yb=58, ya=60)
+    http = FlipHttp([70, 66, 35])  # Up, still Up, then flips to Down
+    t = NOW - timedelta(minutes=4)  # 11.5 min left
+    eng.now_fn = lambda: t
+    asyncio.run(eng.ai_cycle(http))
+    assert eng.ledger.signed_positions() == {"KXBTC15M-26DEC201345-45": 10}
+    eng.now_fn = lambda: t + timedelta(seconds=60)  # too soon to restudy
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 1
+    eng.now_fn = lambda: t + timedelta(seconds=125)  # 2 min later: still Up -> hold
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 2 and eng.ledger.signed_positions()
+    eng.client.m15 = _market(yb=40, ya=42)  # price fell
+    eng.now_fn = lambda: t + timedelta(seconds=250)  # read flips -> sell at the bid
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 3 and not eng.ledger.signed_positions()
+    sold = [o for o in eng.datalog.rows("order") if o.get("action") == "sell"][0]
+    assert sold["fill_price"] == 40 and "read flipped" in sold["reason"]
+    s = [r for r in eng.datalog.rows("settle")][0]
+    assert s["result"] == "sold" and s["pnl"] == 400 - 600 - 17  # sell fee 17c
+    # no new bet on this market after the exit, even at a later check
+    eng.now_fn = lambda: t + timedelta(minutes=8)
+    asyncio.run(eng.ai_cycle(FakeHttp(20)))
+    assert not eng.ledger.signed_positions()
