@@ -238,7 +238,8 @@ class WeatherEngine:
         self._ai_done: set[tuple[str, float]] = set()  # (ticker, checkpoint)
         self._ai_tickers: dict[str, str] = {}  # tickers Claude called -> asset
         self._ai_last_at: dict[str, datetime] = {}  # last study per ticker
-        self._ai_exited: set[str] = set()  # one bet per market, even after an exit
+        self._ai_exited: set[str] = set()
+        self._ai_seen: set[str] = set()  # one bet per market, even after an exit
         self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
@@ -1605,32 +1606,38 @@ class WeatherEngine:
                    "p_up": call.p_up, "up_ask": up_ask, "down_ask": down_ask,
                    "call": call.call, "key_levels": call.key_levels,
                    "reasoning": call.reasoning, "cost_cents": round(call.cost_cents, 2)}
+            first = m.ticker not in self._ai_seen
+            self._ai_seen.add(m.ticker)
+            if holding:
+                row["step"] = "recheck (holding)"
+                row["action"] = await self._ai_maybe_exit(m, holding, call.p_up)
+            else:
+                row["step"] = "first look" if first else "check"
+                row["action"] = await self._ai_bet(m, call.p_up, up_ask, down_ask)
             self.datalog.write("ai", **row)
             st["last"] = row
-            logger.warning("AI %s %.0f%% up (Kalshi Up %sc): %s", m.ticker, call.p_up, up_ask,
-                           call.reasoning[:160])  # fmt: skip
-            if holding:
-                await self._ai_maybe_exit(m, holding, call.p_up)
-            else:
-                await self._ai_bet(m, call.p_up, up_ask, down_ask)
+            logger.warning("AI %s %.0f%% up (Kalshi Up %sc) -> %s: %s", m.ticker, call.p_up,
+                           up_ask, row["action"], call.reasoning[:160])  # fmt: skip
 
     async def _ai_bet(self, m: Market, p_up: float, up_ask: int | None,
-                      down_ask: int | None) -> None:  # fmt: skip
+                      down_ask: int | None) -> str:  # fmt: skip
         """Paper bet (10 contracts) when Claude and Kalshi disagree enough; one per market."""
         if self._sure_open is None:
             self._sure_open = self._sure_rebuild()
         if m.ticker in self._sure_open or m.ticker in self._ai_exited:
-            return
+            return "no bet: already bet this market"
         edge = self.ws.ai_edge_cents
         pick = None
         if self.ws.ai_follow:
             lean = p_up - 50
             if abs(lean) < max(self.ws.ai_min_lean, 0.01):
-                return  # Claude has no real read
+                return "no bet: about 50/50"  # Claude has no real read
             side, price = (Side.YES, up_ask) if lean > 0 else (Side.NO, down_ask)
             sure = p_up if lean > 0 else 100 - p_up
-            if not price or price > self.ws.ai_max_price:
-                return
+            if not price:
+                return "no bet: no price on Kalshi"
+            if price > self.ws.ai_max_price:
+                return f"no bet: pick costs {price}c (over {self.ws.ai_max_price}c)"
             pick = (side, price, f"Claude picks {'Up' if lean > 0 else 'Down'} ({sure:.0f}%), "
                                  f"costs {price}c")  # fmt: skip
         elif up_ask and p_up - up_ask >= edge:
@@ -1638,7 +1645,7 @@ class WeatherEngine:
         elif down_ask and (100 - p_up) - down_ask >= edge:
             pick = (Side.NO, down_ask, f"Claude {100 - p_up:.0f}% Down vs Kalshi {down_ask}c")
         if pick is None:
-            return
+            return "no bet: not enough disagreement"
         side, price, why = pick
         d = Decision(
             order=OrderRequest(
@@ -1653,17 +1660,20 @@ class WeatherEngine:
         live = self.mode == "live" and "AI analyst" in self.ws.sure_live_categories
         positions, _, _ = await self._account()
         await self._sure_place(d, positions, m, live)
+        if self._sure_open and m.ticker in self._sure_open:
+            return f"bought {'Up' if side is Side.YES else 'Down'} @{price}c"
+        return "no bet: order didn't fill"
 
     async def _ai_maybe_exit(self, m: Market, holding: tuple[str, Side, int, int],
-                             p_up: float) -> None:  # fmt: skip
+                             p_up: float) -> str:  # fmt: skip
         """Sell if Claude's read has flipped against the side we hold."""
         mode, side, n, cost = holding
         lean = p_up - 50 if side is Side.YES else 50 - p_up  # + = still with us
         if lean > -self.ws.ai_min_lean:
-            return
+            return "held: read still the same way"
         bid = m.yes_bid if side is Side.YES else (100 - m.yes_ask if m.yes_ask else 0)
         if not bid:
-            return
+            return "read flipped, but no buyer on Kalshi"
         price = bid if mode == "paper" else max(1, bid - self.ws.order_bail_slip)
         d = Decision(
             order=OrderRequest(
@@ -1686,7 +1696,7 @@ class WeatherEngine:
         finally:
             self.mode = saved
         if not filled:
-            return
+            return "read flipped, sell didn't fill"
         assert self._sure_open is not None
         sell_fee = fee_cents(got, filled, self.ws.fee_rate)
         pnl = filled * got - cost * filled // n - sell_fee
@@ -1699,6 +1709,7 @@ class WeatherEngine:
         logger.warning("AI EXIT %s: sold %d %s @%dc | pnl %+dc", m.ticker, filled, side.value,
                        got, pnl)  # fmt: skip
         self.datalog.write("settle", ticker=m.ticker, result="sold", pnl=pnl)
+        return f"SOLD @{got}c: read flipped"
 
     async def _ai_results(self) -> None:
         """Record how each market Claude called finished (for the scoreboard)."""

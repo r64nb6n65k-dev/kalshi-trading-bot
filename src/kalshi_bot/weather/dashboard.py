@@ -27,6 +27,7 @@ from kalshi_bot.weather.fifteen_dash import PAGE, build_fifteen_data
 from kalshi_bot.weather.prices import CRYPTO, INDEXES, asset_for
 from kalshi_bot.weather.separation import checkpoint_rows
 from kalshi_bot.weather.sports import league_for
+from kalshi_bot.weather.ai_dash import AI_PAGE, ai_markets
 from kalshi_bot.weather.analyst import ai_scoreboard
 from kalshi_bot.weather.sure import sure_scoreboard
 
@@ -44,7 +45,11 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
     calls.sort(key=lambda r: str(r.get("t", "")), reverse=True)
     day = datetime.now(UTC).date().isoformat()
     spent = sum(float(r.get("cost_cents") or 0) for r in calls if str(r.get("t", "")).startswith(day))
+    orders = recent_rows(engine.datalog.dir, {"order"}, max_files=10_000)
+    settles = recent_rows(engine.datalog.dir, {"settle"}, max_files=10_000)
+    view = ai_markets(calls, orders, settles, results, engine.ws.fee_rate)
     return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
+            "ai_view": view,
             "ai_board": ai_scoreboard(calls), "ai_spent_cents": round(spent, 1),
             "ai_budget_cents": engine.ws.ai_daily_budget_cents}
 
@@ -489,6 +494,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(
                     json.dumps(build_data(self.engine), default=str).encode(), "application/json"
                 )
+            if path == "/download/ai.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
+                cols = ["t", "ticker", "step", "mins_left", "price", "target", "p_up", "up_ask",
+                        "down_ask", "action", "reasoning", "cost_cents"]  # fmt: skip
+                return self._send(to_csv(rows, cols), "text/csv", "ai_calls.csv")
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
                 return self._send(to_csv(rows, ORDER_COLS), "text/csv", "weather_trades.csv")
@@ -526,7 +536,8 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             if path in ("/", "/index.html"):
                 ws = self.engine.ws
-                page = HTML if (ws.weather or ws.sure or ws.ai) else PAGE
+                ai_only = ws.ai and not (ws.weather or ws.sure or ws.fifteen or ws.prices)
+                page = AI_PAGE if ai_only else (HTML if (ws.weather or ws.sure or ws.ai) else PAGE)
                 return self._send(page.encode(), "text/html; charset=utf-8")
             if path == "/classic":
                 return self._send(HTML.encode(), "text/html; charset=utf-8")

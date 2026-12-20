@@ -1,0 +1,131 @@
+"""The AI-only dashboard: one clean page, market by market."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from kalshi_bot.weather.fees import fee_cents
+
+
+def ai_markets(calls: list[dict[str, Any]], orders: list[dict[str, Any]],
+               settles: list[dict[str, Any]], results: dict[str, str],
+               fee_rate: float = 0.07, keep: int = 40) -> dict[str, Any]:  # fmt: skip
+    """Group Claude's calls, the bot's orders and the outcome per market."""
+    by: dict[str, dict[str, Any]] = {}
+    for c in calls:
+        t = str(c.get("ticker"))
+        m = by.setdefault(t, {"ticker": t, "calls": [], "buy": None, "sell": None,
+                              "result": results.get(t), "pnl_cents": None})  # fmt: skip
+        m["calls"].append(c)
+    for o in orders:
+        if o.get("kind") != "ai" or not int(o.get("filled") or 0):
+            continue
+        t = str(o.get("ticker"))
+        m = by.setdefault(t, {"ticker": t, "calls": [], "buy": None, "sell": None,
+                              "result": results.get(t), "pnl_cents": None})  # fmt: skip
+        m["buy" if o.get("action") == "buy" else "sell"] = o
+    settled = {str(s.get("ticker")): s for s in settles}
+    wins = losses = 0
+    pnl_total = 0
+    open_now = []
+    for t, m in by.items():
+        m["calls"].sort(key=lambda r: str(r.get("t", "")))
+        b = m["buy"]
+        if b is None:
+            continue
+        s = settled.get(t)
+        if s is None:
+            open_now.append(t)
+            continue
+        pnl = int(s.get("pnl") or 0) - fee_cents(int(b.get("fill_price") or 0),
+                                                 int(b.get("filled") or 0), fee_rate)  # fmt: skip
+        m["pnl_cents"] = pnl
+        m["how"] = "sold early" if s.get("result") == "sold" else "held to the end"
+        pnl_total += pnl
+        wins += pnl > 0
+        losses += pnl <= 0
+    markets = sorted(by.values(), key=lambda m: str((m["calls"] or [{}])[-1].get("t", "")),
+                     reverse=True)[:keep]  # fmt: skip
+    done = wins + losses
+    return {
+        "markets": markets,
+        "summary": {"bets": done + len(open_now), "wins": wins, "losses": losses,
+                    "open": len(open_now), "pnl_cents": pnl_total,
+                    "win_pct": round(100 * wins / done, 1) if done else None},  # fmt: skip
+    }
+
+
+AI_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kalshi Bot - AI analyst</title>
+<style>
+:root{--bg:#0d1117;--card:#161b22;--line:#30363d;--text:#e6edf3;--dim:#8b949e;
+--good:#3fb950;--bad:#f85149;--warn:#d29922;--link:#58a6ff}
+*{box-sizing:border-box}body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);
+color:var(--text);margin:0;padding:14px 16px 40px;max-width:820px;margin-inline:auto}
+h1{font-size:22px;margin:4px 0}h2{font-size:15px;margin:22px 0 8px;color:var(--dim);
+text-transform:uppercase;letter-spacing:.04em}
+.top{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.badge{padding:3px 9px;border-radius:999px;font-size:12px;font-weight:700}
+.paper{background:#3fb95033;color:var(--good)}.live{background:#f8514933;color:var(--bad)}
+.sub{color:var(--dim);font-size:13px;margin:4px 0}
+.warn{background:#d2992222;border:1px solid var(--warn);border-radius:10px;padding:10px;
+font-size:14px;margin-top:10px}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px}
+.k{color:var(--dim);font-size:12px}.v{font-size:22px;font-weight:700;margin-top:2px}
+.pos{color:var(--good)}.neg{color:var(--bad)}
+.m{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;
+margin-bottom:10px}.m.win{border-left:4px solid var(--good)}.m.loss{border-left:4px solid var(--bad)}
+.m.open{border-left:4px solid var(--link)}
+.mh{display:flex;justify-content:space-between;gap:8px;font-weight:700;font-size:15px}
+.call{border-top:1px solid var(--line);padding:8px 0 2px;font-size:14px}
+.tag{font-size:11px;padding:1px 7px;border-radius:999px;background:#30363d;color:var(--dim);
+margin-right:6px}.act{font-weight:600}.act.buy{color:var(--link)}.act.sell{color:var(--warn)}
+details summary{cursor:pointer;color:var(--dim);font-size:13px;margin-top:3px}
+.why{font-size:13px;color:#c9d1d9;margin:6px 0 2px;line-height:1.4}
+a{color:var(--link)}.empty{color:var(--dim)}
+</style></head><body>
+<div class=top><h1>🎯 AI chart analyst</h1><span id=mode class=badge>…</span></div>
+<div class=sub id=status>Loading…</div><div id=warn></div>
+<h2>Results</h2><div class=g id=tiles></div>
+<h2>Markets</h2><div class=sub>Newest first. Each market shows every time Claude studied the
+charts and what the bot did.</div><div id=list></div>
+<p class=sub><a href="/download/trades.csv">Trades CSV</a> ·
+<a href="/download/settlements.csv">Settlements CSV</a> ·
+<a href="/download/ai.csv">AI calls CSV</a></p>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const money=c=>(c<0?'-':'+')+'$'+(Math.abs(c)/100).toFixed(2);
+const ct=t=>t?new Date(t).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}):'';
+function win(tk){const m=/-(\\d\\d)([A-Z]{3})(\\d\\d)(\\d\\d)(\\d\\d)-/.exec(tk||'');if(!m)return tk;
+const mon={JAN:0,FEB:1,MAR:2,APR:3,MAY:4,JUN:5,JUL:6,AUG:7,SEP:8,OCT:9,NOV:10,DEC:11}[m[2]];
+const end=new Date(Date.UTC(2000+ +m[1],mon,+m[3],+m[4]+5,+m[5]));// ET->UTC (standard time)
+const st=new Date(end-15*60000);return ct(st)+'–'+ct(end)}
+function tile(k,v,cls){return `<div class=c><div class=k>${k}</div><div class="v ${cls||''}">${v}</div></div>`}
+async function r(){try{
+const d=await(await fetch('/api/data',{cache:'no-store'})).json(),a=d.ai_view||{},s=a.summary||{};
+const live=d.mode==='live';$('mode').textContent=live?'LIVE':'PAPER';$('mode').className='badge '+(live?'live':'paper');
+const st=d.ai_status||{};
+$('status').textContent=`Bitcoin 15-minute markets · Claude spent today $${((d.ai_spent_cents||0)/100).toFixed(2)} of $${((d.ai_budget_cents||0)/100).toFixed(2)}`+(st.checked_at?` · checked ${ct(st.checked_at)}`:'');
+$('warn').innerHTML=st.error?`<div class=warn>⚠️ ${esc(st.error)}</div>`:'';
+$('tiles').innerHTML=tile('Profit after fees',s.pnl_cents==null?'-':money(s.pnl_cents),s.pnl_cents>0?'pos':s.pnl_cents<0?'neg':'')+
+tile('Won – Lost',`${s.wins||0} – ${s.losses||0}`)+tile('Win rate',s.win_pct==null?'-':s.win_pct+'%')+
+tile('Bets',s.bets||0)+tile('Open now',s.open||0)+tile('Claude calls',(d.ai_board||{}).calls||0);
+const ms=a.markets||[];
+$('list').innerHTML=ms.length?ms.map(m=>{
+const b=m.buy,res=m.result,p=m.pnl_cents;
+const cls=b?(p==null?'open':(p>0?'win':'loss')):'';
+const side=b?(b.side==='yes'?'Up':'Down'):null;
+const head=`<div class=mh><span>${win(m.ticker)}</span><span>${b?(p==null?'⏳ open':`<span class="${p>0?'pos':'neg'}">${p>0?'✅ won':'❌ lost'} ${money(p)}</span>`):'no bet'}</span></div>`+
+`<div class=sub>${b?`Bet ${side} @${b.fill_price}¢ × ${b.filled}`+(m.how?` · ${m.how}`:''):'Claude looked, no bet'}`+
+(res?` · market finished <b>${res==='yes'?'UP':'DOWN'}</b>`:'')+(m.calls[0]?` · target ${m.calls[0].target}`:'')+`</div>`;
+const calls=m.calls.map(c=>{const act=c.action||'';const k=act.startsWith('bought')?'buy':act.startsWith('SOLD')?'sell':'';
+return `<div class=call><span class=tag>${esc(c.step||'check')}</span>${ct(c.t)} · ${c.mins_left} min left · BTC ${c.price}<br>`+
+`Claude: <b>${c.p_up>=50?Math.round(c.p_up)+'% Up':Math.round(100-c.p_up)+'% Down'}</b> · Kalshi Up ${c.up_ask??'-'}¢ / Down ${c.down_ask??'-'}¢<br>`+
+`<span class="act ${k}">→ ${esc(act||'')}</span><details><summary>Why</summary><div class=why>${esc(c.reasoning)}</div></details></div>`}).join('');
+return `<div class="m ${cls}">${head}${calls}</div>`}).join(''):'<div class=empty>No markets yet. Claude studies each Bitcoin market at 12, 8 and 4 minutes left.</div>';
+}catch(e){$('status').textContent="Dashboard can't reach the bot: "+e}}
+r();setInterval(r,15000);
+</script></body></html>"""
