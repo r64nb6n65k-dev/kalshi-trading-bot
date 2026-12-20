@@ -100,6 +100,7 @@ from kalshi_bot.weather.stations import (
     climate_today,
     resolve_stations,
 )
+from kalshi_bot.weather.sure import favourite, favourite_order, guess_category
 from kalshi_bot.weather.strategy import Budget, Decision, WeatherStrategy
 from kalshi_bot.weather.trend import PriceHistory, side_is_up, tag
 
@@ -226,6 +227,9 @@ class WeatherEngine:
         self._fast_snaps: list[dict[str, Any]] = []
         self._sports_series: tuple[float, list[str]] = (float("-inf"), [])
         self._series_markets: dict[str, tuple[float, list[Market]]] = {}
+        self._categories: dict[str, str] = {}
+        self._sure_open: dict[str, tuple[str, Side, int, int]] | None = None  # mode, side, n, cost
+        self.sure_status: dict[str, Any] = {}
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
         self.fifteen_status: dict[str, Any] = {}
@@ -1079,6 +1083,7 @@ class WeatherEngine:
         due = [t for t in self.ledger.positions if day_of(t) <= today or day_of(t) == "unknown"]
         if self.ws.fifteen:
             due = [t for t in due if not is_fifteen(t)]  # _settle_fifteen does these
+        due = [t for t in due if t not in (self._sure_open or {})]  # _sure_settle does these
         settled = 0
         waiting: list[str] = []
         errors: list[str] = []
@@ -1215,6 +1220,8 @@ class WeatherEngine:
         """Plain reason a decided market wasn't bought (for the dashboard)."""
         if positions.get(m.ticker):
             return "already bet"
+        if v.p_win < self.ws.sure_min_confidence:
+            return "not certain (only bets what already happened)"
         if secs < self.ws.price_stop_seconds:
             return "too close to close"
         price = m.yes_ask if v.side is Side.YES else (
@@ -1331,6 +1338,133 @@ class WeatherEngine:
                 f"{window / 60:.0f} min before close", rows, mine,
             ))  # fmt: skip
         return out
+
+    # ------------------------------------------------------------------
+    # Sure bets: every open market, every category (sure.py)
+    # ------------------------------------------------------------------
+    async def _category(self, m: Market) -> str:
+        ev = m.event_ticker or m.ticker.rsplit("-", 1)[0]
+        if ev not in self._categories:
+            try:
+                c = str((await self.client.get_event(ev)).get("category") or "")
+            except Exception as exc:  # noqa: BLE001
+                logger.info("category lookup failed for %s: %s", ev, exc)
+                c = ""
+            self._categories[ev] = c or guess_category(m.ticker)
+        return self._categories[ev]
+
+    def _sure_rebuild(self) -> dict[str, tuple[str, Side, int, int]]:
+        """Open sure bets from the log, so a restart keeps tracking them."""
+        settled = {str(r.get("ticker")) for r in self.datalog.rows("settle")}
+        out: dict[str, tuple[str, Side, int, int]] = {}
+        for o in self.datalog.rows("order"):
+            t = str(o.get("ticker"))
+            n = int(o.get("filled") or 0)
+            if o.get("kind") == "sure" and o.get("action") == "buy" and n and t not in settled:
+                out[t] = (str(o.get("mode")), Side(str(o.get("side"))), n,
+                          n * int(o.get("fill_price") or 0))  # fmt: skip
+        return out
+
+    def _sure_lost_today(self, now: datetime) -> int:
+        """Real money lost on sure bets today (after fees), in cents (positive = lost)."""
+        day = now.date().isoformat()
+        live = {str(o.get("ticker")): o for o in self.datalog.rows("order")
+                if o.get("kind") == "sure" and o.get("mode") == "live"}  # fmt: skip
+        pnl = 0
+        for s in self.datalog.rows("settle"):
+            o = live.get(str(s.get("ticker")))
+            if o is not None and str(s.get("t", "")).startswith(day):
+                pnl += int(s.get("pnl") or 0) - fee_cents(
+                    int(o.get("fill_price") or 0), int(o.get("filled") or 0), self.ws.fee_rate)
+        return -pnl
+
+    async def _sure_settle(self) -> None:
+        assert self._sure_open is not None
+        for t, (mode, side, n, cost) in list(self._sure_open.items()):
+            try:
+                m = await self.client.get_market(t)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("sure settle lookup %s failed: %s", t, exc)
+                continue
+            if m.result not in ("yes", "no"):
+                continue
+            if mode == "paper":
+                pnl = self.ledger.settle(t, m.result)
+            else:
+                pnl = (n * 100 if m.result == side.value else 0) - cost
+            del self._sure_open[t]
+            logger.warning("SURE SETTLED %s (%s) -> %s | pnl %+dc", t, mode, m.result, pnl)
+            self.datalog.write("settle", ticker=t, result=m.result, pnl=pnl)
+
+    async def sure_cycle(self) -> None:
+        now = self.now_fn()
+        status: dict[str, Any] = {"checked_at": now.isoformat(timespec="seconds"),
+                                  "markets": 0, "candidates": 0, "bets": 0,
+                                  "categories": {}, "skipped": {}, "error": None}  # fmt: skip
+        self.sure_status = status
+        if self._sure_open is None:
+            self._sure_open = self._sure_rebuild()
+        await self._sure_settle()
+        try:
+            markets = await self.client.get_all_markets(
+                status="open", min_close_ts=int(now.timestamp()) - 1,
+                max_close_ts=int(now.timestamp() + self.ws.sure_window_minutes * 60),
+                mve_filter="exclude",
+            )  # fmt: skip
+        except Exception as exc:
+            logger.warning("sure: market search failed: %s", exc)
+            status["error"] = f"Kalshi search failed: {exc}"[:200]
+            return
+        status["markets"] = len(markets)
+        positions, _, _ = await self._account()
+        lost = self._sure_lost_today(now)
+        for m in markets:
+            pick, why = favourite(m, now, self.ws)
+            if pick is None:
+                status["skipped"][why] = status["skipped"].get(why, 0) + 1
+                continue
+            cat = await self._category(m)
+            status["candidates"] += 1
+            status["categories"][cat] = status["categories"].get(cat, 0) + 1
+            if positions.get(m.ticker) or m.ticker in self._sure_open:
+                continue
+            live = self.mode == "live" and cat in self.ws.sure_live_categories
+            if live and lost >= self.ws.sure_daily_loss_limit_cents:
+                status["skipped"]["daily loss limit hit"] = (
+                    status["skipped"].get("daily loss limit hit", 0) + 1)
+                continue
+            if self.mode == "log":
+                continue
+            d = favourite_order(m, pick, cat, self.ws.sure_contracts)
+            await self._sure_place(d, positions, m, live)
+
+    async def _sure_place(self, d: Decision, positions: dict[str, int], m: Market,
+                          live: bool) -> None:  # fmt: skip
+        """Paper bet unless this category is allowed real money."""
+        assert self._sure_open is not None
+        mode = self.mode
+        if not live:
+            self.mode = "paper"  # paper fill, even while the bot is live
+        try:
+            filled, price = await self._execute(d, positions, m.event_ticker or m.ticker,
+                                                check_risk=live)  # fmt: skip
+        finally:
+            self.mode = mode
+        if filled:
+            self._sure_open[m.ticker] = ("live" if live else "paper", d.order.side, filled,
+                                         filled * price)  # fmt: skip
+            self.sure_status["bets"] = self.sure_status.get("bets", 0) + 1
+
+    async def _sure_loop(self) -> None:
+        while self._running:
+            try:
+                await self.sure_cycle()
+            except Exception:
+                logger.exception("sure cycle failed; continuing")
+                self.last_error = (
+                    f"{datetime.now(UTC):%H:%M:%S} UTC: {traceback.format_exc(limit=1)}"
+                )
+            await asyncio.sleep(self.ws.sure_poll_seconds)
 
     async def fast_cycle(self) -> None:
         now = self.now_fn()
@@ -2114,6 +2248,9 @@ class WeatherEngine:
         fast_task: asyncio.Task[None] | None = None
         fifteen_task: asyncio.Task[None] | None = None
         lag_task: asyncio.Task[None] | None = None
+        sure_task: asyncio.Task[None] | None = None
+        if self.ws.sure:
+            sure_task = asyncio.create_task(self._sure_loop(), name="sure")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
@@ -2139,7 +2276,7 @@ class WeatherEngine:
                 await asyncio.sleep(self.ws.poll_interval)
         finally:
             self._running = False
-            for task in (fast_task, fifteen_task, lag_task):
+            for task in (fast_task, fifteen_task, lag_task, sure_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

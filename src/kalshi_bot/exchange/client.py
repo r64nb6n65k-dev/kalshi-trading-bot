@@ -248,6 +248,12 @@ class KalshiClient:
         data = await self._request("GET", f"/markets/{ticker}")
         return Market.model_validate(data["market"])
 
+    async def get_event(self, event_ticker: str) -> dict[str, Any]:
+        """The event (has Kalshi's ``category``: Politics, Sports, Economics...)."""
+        data = await self._request("GET", f"/events/{event_ticker}")
+        ev = data.get("event")
+        return ev if isinstance(ev, dict) else {}
+
     async def get_series_list(self, category: str) -> list[dict[str, Any]]:
         """All series in a Kalshi category (e.g. "Sports", "Crypto")."""
         data = await self._request("GET", "/series", params={"category": category})

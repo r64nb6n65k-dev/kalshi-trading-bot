@@ -161,6 +161,8 @@ def lock_bet(
     """Buy our side if it's priced below its chance of winning (minus the cushion)."""
     if positions.get(market.ticker):
         return None  # one bet per market
+    if v.p_win < ws.sure_min_confidence:
+        return None  # only things that already happened
     if v.side is Side.YES:
         price = market.yes_ask
     else:
@@ -172,7 +174,7 @@ def lock_bet(
     limit = min(ws.live_max_price, int(v.p_win * 100) - ws.live_cushion_cents)
     if price > limit:
         return None
-    count = min(ws.live_stake_cents // price, ws.max_contracts_per_order)
+    count = ws.sure_contracts
     if v.side is Side.YES and market.yes_ask_size:
         count = min(count, market.yes_ask_size)
     room = budget.remaining(ws, market.ticker, event_ticker, day_iso)
