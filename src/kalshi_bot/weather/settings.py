@@ -178,6 +178,11 @@ class WeatherSettings(BaseModel):
         default=5.0, ge=0, le=50, description="Skip when Claude is this close to 50/50 "
         "(e.g. 5 = needs 55%+ one way).",
     )
+    ai_monitor_seconds: float = Field(
+        default=120.0, gt=0, description="While holding a bet, Claude restudies the charts "
+        "this often and the bot sells if its read flips.",
+    )
+    ai_exit_on_flip: bool = Field(default=True, description="Sell when Claude's read flips.")
     ai_max_price: int = Field(
         default=90, ge=1, le=99, description="Don't pay more than this for Claude's pick."
     )
