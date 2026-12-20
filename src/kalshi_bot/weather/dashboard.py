@@ -203,6 +203,7 @@ def build_data(engine: WeatherEngine) -> dict[str, Any]:
         "sports_status": engine.sports_status,
         "fifteen_status": engine.fifteen_status,
         "sure_status": engine.sure_status,
+        "universe": engine.universe,
         "sure_live": engine.ws.sure_live_categories,
         "sure_board": sure_scoreboard(
             recent_rows(engine.datalog.dir, {"order"}, max_files=10_000),
@@ -247,7 +248,7 @@ SETTLE_COLS = ["t", "ticker", "result", "pnl"]
 
 HTML = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Weather Bot</title>
+<title>Kalshi Bot</title>
 <style>
 :root{--bg:#0d1117;--card:#161b22;--line:#30363d;--text:#e6edf3;--dim:#8b949e;
 --good:#3fb950;--bad:#f85149;--warn:#d29922;--link:#58a6ff}
@@ -275,12 +276,13 @@ tr.hot td{background:#3fb95018}.bar{height:6px;background:#1f6feb;border-radius:
 details summary{cursor:pointer;list-style:none}details summary::-webkit-details-marker{display:none}
 a{color:var(--link)}.scroll{overflow-x:auto}.empty{color:var(--dim);font-size:14px}
 </style></head><body>
-<div class=top><h1>🌤️ Weather Bot</h1><span id=mode class=badge>…</span></div>
-<div class=sub id=status>Loading…</div><div id=err></div><div id=health></div>
+<div class=top><h1>🎯 Kalshi Bot</h1><span id=mode class=badge>…</span></div>
+<div class=sub id=status>Loading…</div><div id=err></div>
+<h2>Sure bets — every category</h2><div class=sub>10 contracts a bet, held to the end.
+📝 = paper (no real money) until that category proves itself.</div><div id=sure></div>
+<div id=health></div>
 <h2>Money</h2><div class=g id=money></div>
 <h2>Results</h2><div class=g id=stats></div>
-<h2>Sure bets by category</h2><div class=sub>Every category, 10 contracts a bet, held to
-the end. 📝 = paper (no real money) until that category proves itself.</div><div id=sure></div>
 <h2>Scoreboard by market type</h2><div id=score></div>
 <h2>Open bets</h2><div class=list id=open></div>
 <h2>Markets right now</h2><div class=sub>"Odds" = how sure the bot is, from live readings
@@ -352,7 +354,12 @@ card('Open bets (mark)',sgn(a.unrealized_cents),cls(a.unrealized_cents))+
 card('Cash available',usd(a.bankroll_cents))+card('In open bets',usd(a.open_cost_cents))+
 card('Fees paid',usd(a.fees_cents));}
 const us=d.sure_status||{},ub=d.sure_board||[];
-$('sure').innerHTML=(us.checked_at?`<div class=s>Last scan ${ago(us.checked_at)}: ${us.markets}`+
+const uv=d.universe||{};
+const uline=uv.checked_at?`<div class=s>Watching all of Kalshi: ${uv.events} open events`+
+(uv.markets?` (${uv.markets} markets)`:'')+' · '+Object.entries(uv.categories||{})
+.map(([k,v])=>`${k} ${v}`).join(' · ')+'</div>':(uv.error?`<div class=s>⚠️ event count: `+
+`${uv.error}</div>`:'<div class=s>Counting every open market on Kalshi…</div>');
+$('sure').innerHTML=uline+(us.checked_at?`<div class=s>Last scan ${ago(us.checked_at)}: ${us.markets}`+
 ` markets ending within the window · ${us.candidates} big favourites · ${us.bets||0} new bets`+
 (us.error?` · ⚠️ ${us.error}`:'')+`</div><div class=s>Real money on: ${
 (d.sure_live||[]).join(', ')||'none yet (all paper)'}</div>`:'<div class=s>Not scanned yet.</div>')+

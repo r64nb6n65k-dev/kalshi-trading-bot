@@ -44,7 +44,7 @@ def test_http_routes(tmp_path: Path) -> None:
     base = f"http://127.0.0.1:{server.server_address[1]}"
     try:
         html = urllib.request.urlopen(base + "/").read().decode()
-        assert "Weather Bot" in html
+        assert "Kalshi Bot" in html
         data = json.loads(urllib.request.urlopen(base + "/api/data").read())
         assert data["mode"] == "paper"
         csv_text = urllib.request.urlopen(base + "/download/trades.csv").read().decode()

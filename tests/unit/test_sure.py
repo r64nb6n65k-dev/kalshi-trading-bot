@@ -154,3 +154,27 @@ def test_restart_keeps_tracking_open_bets(tmp_path: Path) -> None:
     asyncio.run(eng2.sure_cycle())
     assert eng2._sure_open is not None and list(eng2._sure_open) == ["KXSENATE-26-X"]
     assert len([o for o in eng2.datalog.rows("order") if o.get("kind") == "sure"]) == 1
+
+
+def test_counts_every_open_event_by_category(tmp_path: Path) -> None:
+    eng = _eng(tmp_path, "paper", [_mk("KXFED-26-X", 94, 95)])
+
+    async def events(**params: Any) -> list[dict[str, Any]]:
+        assert params["status"] == "open"
+        return [{"event_ticker": "KXFED-26", "category": "Economics"},
+                {"event_ticker": "KXSENATE-26", "category": "Politics"},
+                {"event_ticker": "KXHOUSE-26", "category": "Politics"}]  # fmt: skip
+
+    eng.client.get_all_events = events  # type: ignore[attr-defined]
+    asyncio.run(eng.sure_cycle())
+    assert eng.universe["events"] == 3
+    assert eng.universe["categories"] == {"Politics": 2, "Economics": 1}
+    assert eng.sure_status["categories"] == {"Economics": 1}  # category known from the count
+
+
+def test_espn_sends_a_browser_identity() -> None:
+    from kalshi_bot.weather.sports import EspnClient
+
+    c = EspnClient()
+    assert "Mozilla" in c.headers["User-Agent"]
+    asyncio.run(c.aclose())

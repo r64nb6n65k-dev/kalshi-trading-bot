@@ -230,6 +230,8 @@ class WeatherEngine:
         self._categories: dict[str, str] = {}
         self._sure_open: dict[str, tuple[str, Side, int, int]] | None = None  # mode, side, n, cost
         self.sure_status: dict[str, Any] = {}
+        self.universe: dict[str, Any] = {}  # every open event on Kalshi, by category
+        self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
         self.fifteen_status: dict[str, Any] = {}
@@ -1396,8 +1398,36 @@ class WeatherEngine:
             logger.warning("SURE SETTLED %s (%s) -> %s | pnl %+dc", t, mode, m.result, pnl)
             self.datalog.write("settle", ticker=t, result=m.result, pnl=pnl)
 
+    async def _refresh_universe(self, now: datetime) -> None:
+        """Every 30 min: count every open event on Kalshi by category (and remember
+        each event's category, so the scan needs no extra lookups)."""
+        if time.monotonic() - self._universe_at < 1800:
+            return
+        self._universe_at = time.monotonic()
+        try:
+            events = await self.client.get_all_events(status="open")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("open-event count failed: %s", exc)
+            self.universe = {**self.universe, "error": f"{exc}"[:200]}
+            return
+        counts: dict[str, int] = {}
+        markets = 0
+        for e in events:
+            c = str(e.get("category") or "Other")
+            counts[c] = counts.get(c, 0) + 1
+            if e.get("event_ticker"):
+                self._categories[str(e["event_ticker"])] = c
+            markets += int(e.get("market_count") or len(e.get("markets") or []) or 0)
+        self.universe = {"checked_at": now.isoformat(timespec="seconds"), "events": len(events),
+                         "markets": markets or None,
+                         "categories": dict(sorted(counts.items(), key=lambda x: -x[1])),
+                         "error": None}  # fmt: skip
+        logger.warning("Kalshi open events: %d in %d categories", len(events), len(counts))
+
     async def sure_cycle(self) -> None:
         now = self.now_fn()
+        if hasattr(self.client, "get_all_events"):
+            await self._refresh_universe(now)
         status: dict[str, Any] = {"checked_at": now.isoformat(timespec="seconds"),
                                   "markets": 0, "candidates": 0, "bets": 0,
                                   "categories": {}, "skipped": {}, "error": None}  # fmt: skip
