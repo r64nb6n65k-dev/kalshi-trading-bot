@@ -241,3 +241,103 @@ def test_keeps_watching_and_exits_when_the_read_flips(tmp_path: Path,
     eng.now_fn = lambda: t + timedelta(minutes=8)
     asyncio.run(eng.ai_cycle(FakeHttp(20)))
     assert not eng.ledger.signed_positions()
+
+
+def test_ai_bets_settle_with_sure_bets_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.ws = eng.ws.model_copy(update={"sure": False})
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))  # Up at 60c
+    assert eng.ledger.signed_positions()
+    eng.client.results = {"KXBTC15M-26DEC201345-45": "no"}
+    eng.client.m15 = _market(mins_left=-1)  # market over
+    eng.now_fn = lambda: NOW + timedelta(minutes=9)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))
+    s = list(eng.datalog.rows("settle"))
+    assert s and s[0]["result"] == "no" and s[0]["pnl"] == -600
+
+
+
+def test_full_day_simulation_trades_settles_and_dashboard_adds_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three markets, run cycle by cycle like the real bot (every 15 s):
+    A: Claude says Up, holds through rechecks, market finishes Up  -> win
+    B: Claude says Down, read flips on a recheck                   -> sold early
+    C: Claude says ~50/50 every time                               -> no bet
+    plus a restart in the middle of market A."""
+    from kalshi_bot.weather.ai_dash import ai_markets
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    base = datetime(2026, 12, 20, 19, 30, tzinfo=UTC)  # 1:30 PM CT
+
+    def mk(i: int, yb: int, ya: int) -> Market:
+        close = base + timedelta(minutes=15 * (i + 1))
+        tk = f"KXBTC15M-26DEC20{(close - timedelta(hours=5)):%H%M}-{close:%M}"
+        return Market.model_validate({"ticker": tk, "yes_bid": yb, "yes_ask": ya,
+                                      "status": "active", "close_time": close.isoformat(),
+                                      "floor_strike": 46800.0})  # fmt: skip
+
+    reads = {0: 68.0, 1: 30.0, 2: 52.0}
+    http = FlipHttp([0])
+
+    async def post(url: str, headers: dict[str, str], json: dict[str, Any],
+                   timeout: float) -> Resp:  # fmt: skip
+        http.prompts.append("x")
+        reply = {"p_up": http.p_up, "call": "", "reasoning": "chart read"}
+        return Resp({"content": [{"type": "text", "text": __import__("json").dumps(reply)}],
+                     "usage": {"input_tokens": 8000, "output_tokens": 300}})  # fmt: skip
+
+    http.post = post  # type: ignore[method-assign]
+    tickers = []
+    for i in range(3):
+        m = mk(i, 55, 57)
+        tickers.append(m.ticker)
+        start = base + timedelta(minutes=15 * i)
+        for step in range(60):  # every 15 s through the market
+            now = start + timedelta(seconds=15 * step)
+            eng.now_fn = lambda now=now: now
+            http.p_up = reads[i]
+            if i == 1 and step >= 50:  # market B: the read flips late, price drops
+                http.p_up = 70.0
+                m = mk(i, 62, 64)
+            if i == 0 and step == 30:  # restart in the middle of market A
+                led = eng.ledger
+                eng = _eng(tmp_path)
+                eng.ledger = led
+                eng.now_fn = lambda now=now: now
+            eng.client.m15 = m
+            asyncio.run(eng.ai_cycle(http))
+        eng.client.results[m.ticker] = "yes" if i == 0 else "no"
+
+    eng.client.m15 = mk(3, 50, 52)
+    eng.now_fn = lambda: base + timedelta(minutes=46)
+    asyncio.run(eng.ai_cycle(http))  # settles A (B was sold, C had no bet)
+
+    calls = list(eng.datalog.rows("ai"))
+    orders = list(eng.datalog.rows("order"))
+    settles = list(eng.datalog.rows("settle"))
+    results = {r["ticker"]: r["result"] for r in eng.datalog.rows("ai_result")}
+    view = ai_markets(calls, orders, settles, results)
+    by = {m["ticker"]: m for m in view["markets"]}
+    a, b, c = (by[t] for t in tickers)
+    # A: one buy, rechecks every ~2 min while holding, held, won after fees
+    assert a["buy"]["side"] == "yes" and a["sell"] is None
+    assert a["calls"][0]["step"] == "first look" and a["calls"][0]["action"] == "bought Up @57c"
+    assert any(x["step"] == "recheck (holding)" for x in a["calls"])
+    assert all(x["action"].startswith(("bought", "held")) for x in a["calls"])
+    assert a["pnl_cents"] == 430 - 18 and a["how"] == "held to the end"
+    # B: bought Down, sold when the read flipped, at the Down bid (100-64=36)
+    assert b["buy"]["side"] == "no" and b["sell"]["fill_price"] == 36
+    assert any(x["action"] == "SOLD @36c: read flipped" for x in b["calls"])
+    assert b["how"] == "sold early" and b["pnl_cents"] < 0
+    # C: looked at 12/8/4 min left, never bet
+    assert c["buy"] is None and len(c["calls"]) == 3
+    assert all(x["action"] == "no bet: about 50/50" for x in c["calls"])
+    # one bet per market, nothing left open, summary adds up
+    assert sum(1 for o in orders if o.get("action") == "buy") == 2
+    assert not eng.ledger.signed_positions()
+    s = view["summary"]
+    assert (s["bets"], s["wins"], s["losses"], s["open"]) == (2, 1, 1, 0)
+    assert s["pnl_cents"] == a["pnl_cents"] + b["pnl_cents"]
