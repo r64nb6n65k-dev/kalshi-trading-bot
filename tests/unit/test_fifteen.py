@@ -206,12 +206,11 @@ def test_engine_off_switch(tmp_path: Path) -> None:
     assert eng.ws.fifteen is False
 
 
-def test_defaults_are_sure_bets_only() -> None:
+def test_defaults_are_ai_analyst_only() -> None:
     ws = WeatherSettings()
-    assert not ws.fifteen and ws.strategy == "live" and ws.sure
-    assert ws.weather and ws.sports and not ws.prices
-    assert ws.sure_contracts == 10 and ws.sure_min_confidence >= 0.99
-    assert ws.sure_live_categories == []  # big favourites: paper until proven
+    assert ws.ai and ws.ai_markets == ["BTC"]
+    assert not (ws.fifteen or ws.sure or ws.weather or ws.sports or ws.prices or ws.lagwatch)
+    assert ws.sure_contracts == 10 and ws.sure_live_categories == []  # paper until proven
 
 
 def test_weather_off_cycle_touches_no_weather_markets(tmp_path: Path) -> None:
