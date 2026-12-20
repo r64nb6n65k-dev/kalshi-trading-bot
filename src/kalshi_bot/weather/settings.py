@@ -188,6 +188,11 @@ class WeatherSettings(BaseModel):
         default=98, ge=0, le=99, description="Sell once our side can be sold for this many "
         "cents or more (0 = off, hold to the end).",
     )
+    ai_stale_cents: int = Field(
+        default=10, ge=0, description="If Claude's pick got this much cheaper while it was "
+        "thinking (market moved against its read), don't buy; take a fresh look (0 = off).",
+    )
+    ai_max_relooks: int = Field(default=2, ge=0, description="Fresh looks per market.")
     ai_buy_slip: int = Field(
         default=3, ge=0, le=10, description="Live buys: pay up to this many cents above the "
         "ask seen in the live order book, so the order fills.",

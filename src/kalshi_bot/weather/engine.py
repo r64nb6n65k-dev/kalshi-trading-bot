@@ -239,7 +239,9 @@ class WeatherEngine:
         self._ai_tickers: dict[str, str] = {}  # tickers Claude called -> asset
         self._ai_last_at: dict[str, datetime] = {}  # last study per ticker
         self._ai_exited: set[str] = set()
-        self._ai_seen: set[str] = set()  # one bet per market, even after an exit
+        self._ai_seen: set[str] = set()
+        self._ai_relooks: dict[str, int] = {}
+        self._ai_relook_now: set[str] = set()  # one bet per market, even after an exit
         self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
@@ -1591,7 +1593,9 @@ class WeatherEngine:
             last = self._ai_last_at.get(m.ticker)
             watch = bool(holding) and self.ws.ai_exit_on_flip and (
                 last is None or (now - last).total_seconds() >= self.ws.ai_monitor_seconds)
-            if not (due or watch) or secs < 30:
+            relook = m.ticker in self._ai_relook_now and not holding
+            self._ai_relook_now.discard(m.ticker)
+            if not (due or watch or relook) or secs < 30:
                 continue
             for c in due:
                 self._ai_done.add((m.ticker, c))
@@ -1624,7 +1628,7 @@ class WeatherEngine:
                 row["step"] = "recheck (holding)"
                 row["action"] = await self._ai_maybe_exit(m, holding, call.p_up)
             else:
-                row["step"] = "first look" if first else "check"
+                row["step"] = "fresh look" if relook else ("first look" if first else "check")
                 row["action"] = await self._ai_bet(m, call.p_up, up_ask, down_ask)
             self.datalog.write("ai", **row)
             st["last"] = row
@@ -1660,19 +1664,26 @@ class WeatherEngine:
             return "no bet: not enough disagreement"
         side, price, why = pick
         live = self.mode == "live" and "AI analyst" in self.ws.sure_live_categories
-        if live:
-            # Re-read the live order book and allow a few cents, so the order fills.
-            try:
-                q = book_quotes(await self.client.get_orderbook(m.ticker), side)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("AI order book read failed: %s", exc)
-                q = None
-            ask = q[0] if q else price
-            if not ask:
-                return "no bet: nobody selling on Kalshi"
-            if ask > self.ws.ai_max_price:
-                return f"no bet: pick now costs {ask}c (over {self.ws.ai_max_price}c)"
-            price = min(ask + self.ws.ai_buy_slip, self.ws.ai_max_price)
+        # Re-read the live order book: prices can move while Claude is thinking.
+        try:
+            q = book_quotes(await self.client.get_orderbook(m.ticker), side)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("AI order book read failed: %s", exc)
+            q = None
+        ask = q[0] if q else price
+        if not ask:
+            return "no bet: nobody selling on Kalshi"
+        moved = price - ask  # + = the pick got cheaper = market moved against Claude's read
+        if self.ws.ai_stale_cents and moved > self.ws.ai_stale_cents:
+            if self._ai_relooks.get(m.ticker, 0) < self.ws.ai_max_relooks:
+                self._ai_relooks[m.ticker] = self._ai_relooks.get(m.ticker, 0) + 1
+                self._ai_relook_now.add(m.ticker)
+                return (f"no bet: pick fell {price}c -> {ask}c while Claude was thinking; "
+                        "taking a fresh look")  # fmt: skip
+            return f"no bet: pick fell {price}c -> {ask}c while Claude was thinking"
+        if ask > self.ws.ai_max_price:
+            return f"no bet: pick now costs {ask}c (over {self.ws.ai_max_price}c)"
+        price = min(ask + self.ws.ai_buy_slip, self.ws.ai_max_price) if live else ask
         d = Decision(
             order=OrderRequest(
                 ticker=m.ticker, action=Action.BUY, side=side, count=self.ws.sure_contracts,
