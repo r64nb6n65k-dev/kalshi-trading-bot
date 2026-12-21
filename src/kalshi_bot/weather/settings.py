@@ -185,9 +185,13 @@ class WeatherSettings(BaseModel):
     )
     ai_skip_chop: bool = Field(default=True, description="No new bets in choppy markets.")
     ai_skip_claude_choppy: bool = Field(
-        default=False, description="Also skip when Claude labels the market choppy (off: "
-        "Claude's lean was right in 15 of 17 such markets overnight Dec 20-21 and 3 of 3 the "
-        "morning after). Your quiet + near-target rule stays on.",
+        default=True, description="Skip when Claude labels the market choppy (as overnight "
+        "Dec 20-21). Turned off on Dec 21 morning, both trades were choppy markets bought on "
+        "weak reads and sold on noise, so it's back on.",
+    )
+    ai_sell_check_delay: float = Field(
+        default=1.0, ge=0, description="Kalshi's position list can lag a fill by a moment: "
+        "wait this long (up to 3 times) before deciding a sell didn't go through.",
     )
     ai_sell_tries: int = Field(
         default=4, ge=1, le=10, description="Live sells: confirm with Kalshi after each try "

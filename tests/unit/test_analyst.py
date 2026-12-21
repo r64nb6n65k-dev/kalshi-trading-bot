@@ -538,18 +538,18 @@ def test_quiet_but_far_from_target_still_bets(tmp_path: Path,
     assert eng.ledger.signed_positions()
 
 
-def test_claude_says_choppy_is_recorded_but_still_bets(tmp_path: Path,
-                                                       monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+def test_claude_says_choppy_bets_when_switched_off(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
+    eng.ws = eng.ws.model_copy(update={"ai_skip_claude_choppy": False})
     asyncio.run(eng.ai_cycle(eng._chop_http))
     row = list(eng.datalog.rows("ai"))[0]
     assert row["conditions"] == "choppy" and row["action"].startswith("bought")
 
 
-def test_claude_says_choppy_no_bet_when_switched_on(tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+def test_claude_says_choppy_no_bet_by_default(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
-    eng.ws = eng.ws.model_copy(update={"ai_skip_claude_choppy": True})
     asyncio.run(eng.ai_cycle(eng._chop_http))
     row = list(eng.datalog.rows("ai"))[0]
     assert row["action"] == "no bet: choppy (Claude says choppy)" and row["conditions"] == "choppy"
@@ -654,7 +654,8 @@ def _live_down_holder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     eng = _eng(tmp_path)
     eng.mode = "live"
-    eng.ws = eng.ws.model_copy(update={"sure_live_categories": ["AI analyst"]})
+    eng.ws = eng.ws.model_copy(update={"sure_live_categories": ["AI analyst"],
+                                       "ai_sell_check_delay": 0})  # fmt: skip
     eng.book = {"yes": [[11, 100]], "no": [[87, 100]]}
     eng.kalshi_no = 0  # what Kalshi really holds (Down contracts)
 
@@ -732,3 +733,32 @@ def test_good_sell_is_confirmed_once(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert len([o for o in eng.client.sent if o.action.value == "sell"]) == 1
     assert list(eng.datalog.rows("order_error")) == []
     assert list(eng.datalog.rows("ai"))[-1]["action"].startswith("SOLD @")
+
+
+def test_kalshi_slow_to_update_is_not_a_failed_sell(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """Dec 21, 6:40 AM: the sell filled at 31c, Kalshi's position list hadn't caught up,
+    the bot sent a pointless 2nd sell and logged 21c. Now it waits and logs 31c."""
+    eng = _live_down_holder(tmp_path, monkeypatch)
+    real_create = eng.client.create_order
+    reads = {"n": 0}
+    real_held = eng._ai_held
+
+    async def lagging_held(ticker: str, side: Any) -> Any:
+        reads["n"] += 1
+        return 10 if reads["n"] == 1 else await real_held(ticker, side)  # 1st read is stale
+
+    async def create_order(order: Any) -> Any:
+        if order.action.value == "sell":
+            eng.kalshi_no -= order.count
+        return await real_create(order)
+
+    eng._ai_held = lagging_held  # type: ignore[method-assign]
+    eng.client.create_order = create_order  # type: ignore[method-assign]
+    eng.book = {"yes": [[68, 100]], "no": [[31, 100]]}
+    eng.client.m15 = _market(yb=68, ya=69)
+    eng.now_fn = lambda: NOW + timedelta(minutes=2, seconds=5)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))
+    sells = [o for o in eng.client.sent if o.action.value == "sell"]
+    assert len(sells) == 1 and list(eng.datalog.rows("order_error")) == []
+    assert list(eng.datalog.rows("ai"))[-1]["action"] == "SOLD @26c: read flipped"

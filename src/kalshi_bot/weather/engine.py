@@ -1820,6 +1820,11 @@ class WeatherEngine:
             sold = filled
             if mode == "live":
                 held = await self._ai_held(m.ticker, side)
+                waits = 0
+                while held is not None and filled and remaining - held < filled and waits < 3:
+                    await asyncio.sleep(self.ws.ai_sell_check_delay)  # let Kalshi catch up
+                    held = await self._ai_held(m.ticker, side)
+                    waits += 1
                 if held is not None:
                     sold = max(0, remaining - held)
                     if sold != filled:
