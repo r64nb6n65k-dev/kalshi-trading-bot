@@ -538,8 +538,18 @@ def test_quiet_but_far_from_target_still_bets(tmp_path: Path,
     assert eng.ledger.signed_positions()
 
 
-def test_claude_says_choppy_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_claude_says_choppy_is_recorded_but_still_bets(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
+    asyncio.run(eng.ai_cycle(eng._chop_http))
+    row = list(eng.datalog.rows("ai"))[0]
+    assert row["conditions"] == "choppy" and row["action"].startswith("bought")
+
+
+def test_claude_says_choppy_no_bet_when_switched_on(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
+    eng.ws = eng.ws.model_copy(update={"ai_skip_claude_choppy": True})
     asyncio.run(eng.ai_cycle(eng._chop_http))
     row = list(eng.datalog.rows("ai"))[0]
     assert row["action"] == "no bet: choppy (Claude says choppy)" and row["conditions"] == "choppy"
@@ -635,4 +645,90 @@ def test_dec21_5am_sell_uses_the_live_book_and_fills_first_try(
     asyncio.run(eng.ai_cycle(FakeHttp(70)))  # Claude now 70% Up: flip
     sell = eng.client.sent[-1]
     assert sell.action.value == "sell" and sell.no_price == 45  # live bid 50 - 5
+    assert list(eng.datalog.rows("ai"))[-1]["action"].startswith("SOLD @")
+
+
+def _live_down_holder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    from kalshi_bot.exchange.models import Position
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.mode = "live"
+    eng.ws = eng.ws.model_copy(update={"sure_live_categories": ["AI analyst"]})
+    eng.book = {"yes": [[11, 100]], "no": [[87, 100]]}
+    eng.kalshi_no = 0  # what Kalshi really holds (Down contracts)
+
+    async def get_orderbook(ticker: str) -> dict[str, Any]:
+        return eng.book
+
+    async def get_positions(**params: Any) -> list[Any]:
+        return [Position(ticker=params.get("ticker", ""), position=-eng.kalshi_no)]
+
+    eng.client.get_orderbook = get_orderbook  # type: ignore[attr-defined]
+    eng.client.get_positions = get_positions  # type: ignore[method-assign]
+    eng.client.m15 = _market(yb=11, ya=13)
+    asyncio.run(eng.ai_cycle(FakeHttp(16)))  # Claude 84% Down -> buys 10 Down
+    eng.kalshi_no = 10
+    assert eng.ledger.signed_positions() or eng._sure_open
+    return eng
+
+
+def test_sell_that_kalshi_did_not_really_fill_is_retried(tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """Dec 21, 5:43 AM: the bot logged 'sold 25 @31c' but Kalshi shows the position rode
+    to settlement. Now it checks Kalshi after selling and sells again if still held."""
+    eng = _live_down_holder(tmp_path, monkeypatch)
+    real_create = eng.client.create_order
+    calls = []
+
+    async def create_order(order: Any) -> Any:
+        calls.append(order)
+        r = await real_create(order)
+        if order.action.value == "sell" and len([c for c in calls if c.action.value == "sell"]) > 1:
+            eng.kalshi_no -= order.count  # only the 2nd sell really goes through
+        return r  # the fake always *reports* a full fill
+
+    eng.client.create_order = create_order  # type: ignore[method-assign]
+    eng.book = {"yes": [[68, 100]], "no": [[31, 100]]}
+    eng.client.m15 = _market(yb=68, ya=69)
+    eng.now_fn = lambda: NOW + timedelta(minutes=2, seconds=5)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))  # read flips -> sell
+    sells = [c for c in calls if c.action.value == "sell"]
+    assert len(sells) == 2 and eng.kalshi_no == 0
+    assert sells[1].no_price < sells[0].no_price  # second try allows more room
+    errs = list(eng.datalog.rows("order_error"))
+    assert errs and "Kalshi shows 10 still held" in errs[0]["reason"]
+    assert "KXBTC15M-26DEC201345-45" not in eng._sure_open
+
+
+def test_sell_never_confirmed_keeps_the_bet_tracked(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _live_down_holder(tmp_path, monkeypatch)  # Kalshi never lets go of the 10
+    eng.book = {"yes": [[68, 100]], "no": [[31, 100]]}
+    eng.client.m15 = _market(yb=68, ya=69)
+    eng.now_fn = lambda: NOW + timedelta(minutes=2, seconds=5)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))
+    sells = [o for o in eng.client.sent if o.action.value == "sell"]
+    assert len(sells) == 4  # 4 tries
+    assert eng._sure_open["KXBTC15M-26DEC201345-45"][2] == 10  # still tracked: exits keep working
+    assert "still holding 10" in list(eng.datalog.rows("ai"))[-1]["action"]
+    assert list(eng.datalog.rows("settle")) == []  # no fake 'sold' result logged
+
+
+def test_good_sell_is_confirmed_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _live_down_holder(tmp_path, monkeypatch)
+    real_create = eng.client.create_order
+
+    async def create_order(order: Any) -> Any:
+        if order.action.value == "sell":
+            eng.kalshi_no -= order.count
+        return await real_create(order)
+
+    eng.client.create_order = create_order  # type: ignore[method-assign]
+    eng.book = {"yes": [[68, 100]], "no": [[31, 100]]}
+    eng.client.m15 = _market(yb=68, ya=69)
+    eng.now_fn = lambda: NOW + timedelta(minutes=2, seconds=5)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))
+    assert len([o for o in eng.client.sent if o.action.value == "sell"]) == 1
+    assert list(eng.datalog.rows("order_error")) == []
     assert list(eng.datalog.rows("ai"))[-1]["action"].startswith("SOLD @")
