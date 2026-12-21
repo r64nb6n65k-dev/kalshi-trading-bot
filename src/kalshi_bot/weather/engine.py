@@ -1601,14 +1601,9 @@ class WeatherEngine:
             watch = bool(holding) and self.ws.ai_exit_on_flip and (
                 last is None or (now - last).total_seconds() >= self.ws.ai_monitor_seconds)
             drop = 0
-            if holding and self.ws.ai_drop_recheck_cents:
-                bid = self._ai_bid(m, holding[1])
-                peak = max(self._ai_peak.get(m.ticker, 0), bid)
-                self._ai_peak[m.ticker] = peak
-                drop = peak - bid
-                if m.ticker in self._ai_fast:  # the 2-second watcher saw the drop
-                    drop = max(drop, self._ai_fast_drop.get(m.ticker, 0))
-                if drop >= self.ws.ai_drop_recheck_cents and self.ws.ai_exit_on_flip:
+            if holding and m.ticker in self._ai_fast:  # the live-book watcher saw a fast drop
+                drop = self._ai_fast_drop.get(m.ticker, 0)
+                if self.ws.ai_exit_on_flip:
                     watch = True  # price is falling fast: don't wait for the 2-minute recheck
             self._ai_fast.discard(m.ticker)
             relook = m.ticker in self._ai_relook_now and not holding
@@ -1643,9 +1638,8 @@ class WeatherEngine:
             first = m.ticker not in self._ai_seen
             self._ai_seen.add(m.ticker)
             if holding:
-                self._ai_peak[m.ticker] = self._ai_bid(m, holding[1])  # start fresh
-                row["step"] = (f"fast recheck (fell {drop}c)"
-                               if drop >= max(self.ws.ai_drop_recheck_cents, 1)
+                self._ai_peak[m.ticker] = 0  # start fresh: the watcher rebuilds it from the book
+                row["step"] = (f"fast recheck (fell {drop}c)" if drop
                                else "recheck (holding)")  # fmt: skip
                 row["action"] = await self._ai_maybe_exit(m, holding, call.p_up)
             else:
@@ -1745,7 +1739,7 @@ class WeatherEngine:
         """Sell if Claude's read has flipped against the side we hold."""
         side = holding[1]
         lean = p_up - 50 if side is Side.YES else 50 - p_up  # + = still with us
-        if lean > -self.ws.ai_min_lean:
+        if lean > -self.ws.ai_exit_lean:
             return "held: read still the same way"
         return await self._ai_sell(
             m, holding, f"read flipped (Claude now {p_up:.0f}% Up)", "read flipped")
@@ -1771,6 +1765,12 @@ class WeatherEngine:
                            short: str, floor: int) -> str:  # fmt: skip
         mode, side, n, cost = holding
         bid = self._ai_bid(m, side)
+        try:  # the market summary can lag; sell against the live order book
+            q = book_quotes(await self.client.get_orderbook(m.ticker), side)
+            if q:
+                bid = q[2]
+        except Exception as exc:  # noqa: BLE001
+            logger.info("AI sell: order book read failed, using summary: %s", exc)
         if not bid:
             return f"{short}, but no buyer on Kalshi"
         price = bid if mode == "paper" else max(floor, bid - self.ws.order_bail_slip)
@@ -1859,7 +1859,11 @@ class WeatherEngine:
             if self.ws.ai_drop_recheck_cents:
                 peak = max(self._ai_peak.get(t, 0), bid)
                 self._ai_peak[t] = peak
-                if peak - bid >= self.ws.ai_drop_recheck_cents and t not in self._ai_fast:
+                last = self._ai_last_at.get(t)
+                cooled = last is None or (
+                    (self.now_fn() - last).total_seconds() >= self.ws.ai_fast_cooldown_seconds)
+                if peak - bid >= self.ws.ai_drop_recheck_cents and t not in self._ai_fast \
+                        and cooled:
                     self._ai_fast.add(t)
                     self._ai_fast_drop[t] = peak - bid
                     if self._ai_wake is not None:

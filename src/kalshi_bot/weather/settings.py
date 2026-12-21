@@ -200,6 +200,13 @@ class WeatherSettings(BaseModel):
     ai_quiet_gap_dollars: float = Field(
         default=40.0, ge=0, description="...and price is within this many dollars of target."
     )
+    ai_fast_cooldown_seconds: float = Field(
+        default=30.0, ge=0, description="At most one fast recheck this often per bet."
+    )
+    ai_exit_lean: float = Field(
+        default=10.0, ge=0, le=50, description="Sell on a flipped read only when Claude is "
+        "at least 50 + this % the other way (10 = 60%).",
+    )
     ai_monitor_seconds: float = Field(
         default=120.0, gt=0, description="While holding a bet, Claude restudies the charts "
         "this often and the bot sells if its read flips.",
