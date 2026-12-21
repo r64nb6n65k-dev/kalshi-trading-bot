@@ -179,7 +179,11 @@ Reply with ONLY a JSON object, no other text:
 {"p_up": <0-100, chance it finishes above the target>,
  "call": "up" | "down" | "no read",
  "key_levels": [<important prices>],
- "reasoning": "<3-6 plain-English sentences a beginner can follow>"}"""
+ "conditions": "trending" | "choppy",
+ "reasoning": "<3-6 plain-English sentences a beginner can follow>"}
+"conditions": say "choppy" when price is chopping back and forth without a clear \
+direction, reversing often, or drifting on thin volume near the target; say \
+"trending" when there is a clear direction with follow-through."""
 
 
 def build_prompt(ch: Charts, now: datetime, target: float, secs_left: float,
@@ -196,6 +200,8 @@ def build_prompt(ch: Charts, now: datetime, target: float, secs_left: float,
         "(do NOT copy these; give your own read).",
         f"Today's VWAP: {vw_txt}.",
         f"Volume (1-min): {volume_note(ch.m1)}.",
+        f"Chop check (last 30 min): {json.dumps(chop_stats(ch.m1, ch.price, target))} "
+        "(efficiency near 0 = back and forth, 1 = straight line).",
         f"Volume (15-min): {volume_note(ch.m15, 4, 24)}.",
         "Swing levels:",
         f"  1-min (last 3h): {json.dumps(swings(ch.m1[-180:]))}",
@@ -217,6 +223,24 @@ class Call:
     reasoning: str
     key_levels: list[Any]
     cost_cents: float
+    conditions: str = ""  # Claude's label: "trending" or "choppy"
+
+
+def chop_stats(m1: Sequence[Candle], price: float, target: float) -> dict[str, float]:
+    """How choppy is it right now? (numbers the bot can check without Claude)
+
+    efficiency: over the last 30 one-minute candles, how far price got compared with
+      how far it travelled (1.0 = straight line, near 0 = back and forth, going nowhere).
+    volume_x: last 5 minutes' volume compared with the 30 minutes before.
+    gap: dollars between the live price and the target.
+    """
+    closes = [c.c for c in m1[-31:]]
+    path = sum(abs(b - a) for a, b in zip(closes, closes[1:], strict=False))
+    eff = abs(closes[-1] - closes[0]) / path if path > 0 else 0.0
+    recent = sum(c.v for c in m1[-5:]) / 5 if len(m1) >= 5 else 0.0
+    base = sum(c.v for c in m1[-35:-5]) / 30 if len(m1) >= 35 else 0.0
+    return {"efficiency": round(eff, 2), "volume_x": round(recent / base, 2) if base else 1.0,
+            "gap": round(abs(price - target), 2)}  # fmt: skip
 
 
 def parse_reply(text: str) -> dict[str, Any]:
@@ -260,6 +284,7 @@ async def ask_claude(http: Any, api_key: str, model: str, prompt: str) -> Call:
         reasoning=str(data.get("reasoning", ""))[:1200],
         key_levels=list(data.get("key_levels") or [])[:8],
         cost_cents=cost_cents(model, body.get("usage") or {}),
+        conditions=str(data.get("conditions", "")).strip().lower(),
     )
 
 

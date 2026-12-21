@@ -1641,11 +1641,29 @@ class WeatherEngine:
                 row["action"] = await self._ai_maybe_exit(m, holding, call.p_up)
             else:
                 row["step"] = "fresh look" if relook else ("first look" if first else "check")
-                row["action"] = await self._ai_bet(m, call.p_up, up_ask, down_ask)
+                stats = analyst.chop_stats(charts.m1, charts.price, float(m.floor_strike or 0))
+                row.update(conditions=call.conditions, **stats)
+                why = self._ai_chop_reason(call.conditions, stats)
+                row["action"] = (f"no bet: choppy ({why})" if why else
+                                 await self._ai_bet(m, call.p_up, up_ask, down_ask))  # fmt: skip
             self.datalog.write("ai", **row)
             st["last"] = row
             logger.warning("AI %s %.0f%% up (Kalshi Up %sc) -> %s: %s", m.ticker, call.p_up,
                            up_ask, row["action"], call.reasoning[:160])  # fmt: skip
+
+    def _ai_chop_reason(self, conditions: str, stats: dict[str, float]) -> str:
+        """Why this market is too choppy to open a bet ('' = fine)."""
+        ws = self.ws
+        if not ws.ai_skip_chop:
+            return ""
+        if ws.ai_min_efficiency and stats["efficiency"] < ws.ai_min_efficiency:
+            return f"going nowhere, efficiency {stats['efficiency']:.2f}"
+        if stats["volume_x"] < ws.ai_quiet_volume_x and stats["gap"] < ws.ai_quiet_gap_dollars:
+            return (f"quiet ({stats['volume_x']:.1f}x volume) and only "
+                    f"${stats['gap']:.0f} from the target")  # fmt: skip
+        if conditions == "choppy":
+            return "Claude says choppy"
+        return ""
 
     async def _ai_bet(self, m: Market, p_up: float, up_ask: int | None,
                       down_ask: int | None) -> str:  # fmt: skip

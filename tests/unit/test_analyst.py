@@ -490,3 +490,67 @@ def test_claude_gets_the_live_price_not_a_minute_old_close(tmp_path: Path,
     asyncio.run(eng.ai_cycle(http))
     assert "LIVE price right now: 46170.61" in http.prompts[0]
     assert list(eng.datalog.rows("ai"))[0]["price"] == 46170.61
+
+
+def _chop_eng(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, m1_volumes: list[float],
+              p_up: float = 70, conditions: str = "trending",
+              price_vs_target: float = 0) -> Any:  # fmt: skip
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+
+    class ChopHttp(FakeHttp):
+        async def get(self, url: str, params: Any = None, timeout: float = 0) -> Resp:
+            if url.endswith("/ticker"):
+                return Resp({"price": str(46398.53 + price_vs_target)})
+            g = int(params["granularity"])
+            rows = _candles(g, 300)
+            if g == 60:  # newest first: set the last minutes' volume
+                for i, v in enumerate(m1_volumes):
+                    rows[i][5] = v
+            return Resp(rows)
+
+        async def post(self, url: str, headers: dict[str, str], json: dict[str, Any],
+                       timeout: float) -> Resp:  # fmt: skip
+            r = await super().post(url, headers, json, timeout)
+            body = r.json()
+            data = __import__("json").loads(body["content"][0]["text"])
+            data["conditions"] = conditions
+            body["content"][0]["text"] = __import__("json").dumps(data)
+            return Resp(body)
+
+    eng._chop_http = ChopHttp(p_up)
+    return eng
+
+
+def test_quiet_and_near_the_target_is_a_coin_toss_no_bet(tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _chop_eng(tmp_path, monkeypatch, [0.4] * 5, price_vs_target=12)  # 0.2x volume, $12 away
+    asyncio.run(eng.ai_cycle(eng._chop_http))
+    row = list(eng.datalog.rows("ai"))[0]
+    assert row["action"].startswith("no bet: choppy (quiet") and not eng.ledger.signed_positions()
+    assert row["volume_x"] == 0.2 and row["gap"] == 12.0
+
+
+def test_quiet_but_far_from_target_still_bets(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _chop_eng(tmp_path, monkeypatch, [0.4] * 5, price_vs_target=150)
+    asyncio.run(eng.ai_cycle(eng._chop_http))
+    assert eng.ledger.signed_positions()
+
+
+def test_claude_says_choppy_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
+    asyncio.run(eng.ai_cycle(eng._chop_http))
+    row = list(eng.datalog.rows("ai"))[0]
+    assert row["action"] == "no bet: choppy (Claude says choppy)" and row["conditions"] == "choppy"
+    assert not eng.ledger.signed_positions()
+
+
+def test_going_nowhere_alone_does_not_block(tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    from kalshi_bot.weather.analyst import chop_stats
+
+    flat = [Candle(i * 60, 100, 101, 99, 100 + (1 if i % 2 else -1), 1) for i in range(40)]
+    assert chop_stats(flat, 100, 50)["efficiency"] < 0.1
+    eng = _chop_eng(tmp_path, monkeypatch, [], price_vs_target=150)
+    assert eng._ai_chop_reason("trending", {"efficiency": 0.02, "volume_x": 1.0, "gap": 150}) == ""
