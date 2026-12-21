@@ -184,6 +184,17 @@ class WeatherSettings(BaseModel):
         "from its high, Claude rechecks right away (0 = off).",
     )
     ai_skip_chop: bool = Field(default=True, description="No new bets in choppy markets.")
+    ai_chart: bool = Field(
+        default=True, description="Paper test: Claude reads a PICTURE of the chart and decides "
+        "buy/wait/hold/sell itself, next to the live bot (never sends orders).",
+    )
+    ai_chart_model: str = Field(default="claude-opus-5-5")
+    ai_chart_hold_seconds: float = Field(
+        default=60.0, gt=0, description="Chart test: look again this often while holding."
+    )
+    ai_chart_budget_cents: int = Field(
+        default=500, ge=0, description="Chart test: most to spend on Claude per day."
+    )
     ai_skip_claude_choppy: bool = Field(
         default=True, description="Skip when Claude labels the market choppy (as overnight "
         "Dec 20-21). Turned off on Dec 21 morning, both trades were choppy markets bought on "

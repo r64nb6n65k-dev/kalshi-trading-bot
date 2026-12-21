@@ -58,8 +58,20 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
     orders = recent_rows(engine.datalog.dir, {"order"}, max_files=10_000)
     settles = recent_rows(engine.datalog.dir, {"settle"}, max_files=10_000)
     view = ai_markets(calls, orders, settles, results, engine.ws.fee_rate)
+    from kalshi_bot.weather.chartbot import scoreboard as chart_board
+
+    crows = recent_rows(engine.datalog.dir, {"chart", "chart_trade"}, max_files=10_000)
+    looks = sorted((r for r in crows if r.get("type") == "chart"),
+                   key=lambda r: str(r.get("t", "")), reverse=True)  # fmt: skip
+    ct = getattr(engine, "chart", None)
+    chart = {"on": engine.ws.ai_chart, "status": getattr(ct, "status", {}),
+             "board": chart_board([r for r in crows if r.get("type") == "chart_trade"]),
+             "looks": looks[:12],
+             "spent": round(sum(float(r.get("cost_cents") or 0) for r in looks
+                                if str(r.get("t", "")).startswith(day)), 1),
+             "budget": engine.ws.ai_chart_budget_cents}  # fmt: skip
     return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
-            "ai_view": view,
+            "ai_view": view, "chart": chart,
             "ai_board": ai_scoreboard(calls), "ai_spent_cents": round(spent, 1),
             "ai_budget_cents": engine.ws.ai_daily_budget_cents}
 
@@ -504,6 +516,18 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._send(
                     json.dumps(build_data(self.engine), default=str).encode(), "application/json"
                 )
+            if path == "/chart.png":
+                png = getattr(getattr(self.engine, "chart", None), "last_png", None)
+                if not png:
+                    return self._send(b"No chart yet.", "text/plain")
+                return self._send(png, "image/png")
+            if path == "/download/chart.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"chart", "chart_trade"},
+                                   max_files=10_000)  # fmt: skip
+                cols = ["t", "type", "ticker", "step", "mins_left", "price", "target", "up_ask",
+                        "down_ask", "action", "p_up", "did", "kind", "side", "n", "pnl", "why",
+                        "reasoning", "cost_cents"]  # fmt: skip
+                return self._send(to_csv(rows, cols), "text/csv", "chart_test.csv")
             if path == "/download/ai.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
                 cols = ["t", "ticker", "step", "mins_left", "price", "target", "p_up", "up_ask",
