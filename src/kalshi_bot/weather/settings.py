@@ -183,6 +183,18 @@ class WeatherSettings(BaseModel):
         default=20, ge=0, description="While holding: if our side's price falls this much "
         "from its high, Claude rechecks right away (0 = off).",
     )
+    ai_skip_chop: bool = Field(default=True, description="No new bets in choppy markets.")
+    ai_min_efficiency: float = Field(
+        default=0.0, ge=0, le=1, description="Off by default: on 250 recorded markets the "
+        "side ahead won MORE often when the last 30 minutes went nowhere (80%) than in "
+        "trends (65%). Still logged so it can be tuned.",
+    )
+    ai_quiet_volume_x: float = Field(
+        default=0.5, ge=0, description="Coin toss if volume is under this x normal..."
+    )
+    ai_quiet_gap_dollars: float = Field(
+        default=40.0, ge=0, description="...and price is within this many dollars of target."
+    )
     ai_monitor_seconds: float = Field(
         default=120.0, gt=0, description="While holding a bet, Claude restudies the charts "
         "this often and the bot sells if its read flips.",

@@ -507,7 +507,8 @@ class _Handler(BaseHTTPRequestHandler):
             if path == "/download/ai.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
                 cols = ["t", "ticker", "step", "mins_left", "price", "target", "p_up", "up_ask",
-                        "down_ask", "action", "reasoning", "cost_cents"]  # fmt: skip
+                        "down_ask", "conditions", "volume_x", "gap", "efficiency", "action",
+                        "reasoning", "cost_cents"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "ai_calls.csv")
             if path == "/download/trades.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"order"}, max_files=10_000)
