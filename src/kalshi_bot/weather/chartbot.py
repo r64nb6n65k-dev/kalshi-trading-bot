@@ -36,9 +36,17 @@ of Bitcoin (image) while trading a Kalshi 15-minute market: it pays out if Bitco
 finishes ABOVE the blue dashed TARGET line at the end of the window (Up), or \
 below it (Down). Read the chart the way a trader would: trend on the 1-minute, \
 15-minute and 1-hour panels, support and resistance, wicks and rejections, \
-VWAP and its bands, volume surges and fades, momentum and reversals. Kalshi's \
-prices show what other traders think; a fast move against your position is real \
-information, not noise. Make your own call.
+VWAP and its bands, volume surges and fades, momentum and reversals. Make your \
+own call.
+
+Picking a side (no position): your job is to PREDICT THE WINNER. Answer BUY_UP if \
+you think it finishes above the target, BUY_DOWN if below. Do NOT skip because the \
+price looks expensive or "the market already agrees": the bot handles prices and \
+caps them itself. Answer WAIT only when it is truly a toss-up (about 45-55%) or the \
+chart gives no read.
+
+Holding a position: decide HOLD or SELL. Here Kalshi's price matters: a fast move \
+of your side's price against you is real information, not noise.
 
 Reply with ONLY a JSON object:
 {"action": "BUY_UP" | "BUY_DOWN" | "WAIT" | "HOLD" | "SELL",
@@ -240,7 +248,8 @@ class ChartTrader:
             lines.append("Kalshi Up price over the last few minutes (time, bid/ask): "
                          + ", ".join(f"{a} {b}/{c}" for a, b, c in path))  # fmt: skip
         if h is None:
-            lines.append("You hold NO position. Answer BUY_UP, BUY_DOWN or WAIT.")
+            lines.append("You hold NO position. Pick the likely winner: BUY_UP or BUY_DOWN "
+                         "(WAIT only if it's a true toss-up).")
         else:
             side = "Up" if h.side is Side.YES else "Down"
             lines.append(

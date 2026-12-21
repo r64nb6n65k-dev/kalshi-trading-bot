@@ -62,6 +62,9 @@ def test_sends_a_chart_picture_and_buys_what_claude_picks(tmp_path: Path,
     img = base64.b64decode(content[0]["source"]["data"])
     assert content[0]["type"] == "image" and img[:8] == b"\x89PNG\r\n\x1a\n"
     assert "You hold NO position" in content[1]["text"] and "Target" in content[1]["text"]
+    system = http.bodies[0]["system"]
+    assert "PREDICT THE WINNER" in system and "Do NOT skip because the" in system
+    assert "WAIT only if it's a true toss-up" in content[1]["text"]
     row = list(eng.datalog.rows("chart"))[0]
     assert row["action"] == "BUY_UP" and row["did"] == "bought Up @60c (paper)"
     assert row["step"] == "first look" and row["cost_cents"] > 0
