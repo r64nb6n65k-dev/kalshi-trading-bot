@@ -235,6 +235,9 @@ class WeatherEngine:
         self._sweep_at = -1e9
         self._event_bets: dict[str, int] = {}
         self.ai_status: dict[str, Any] = {}
+        from kalshi_bot.weather.chartbot import ChartTrader
+
+        self.chart = ChartTrader(self)
         self._ai_done: set[tuple[str, float]] = set()  # (ticker, checkpoint)
         self._ai_tickers: dict[str, str] = {}  # tickers Claude called -> asset
         self._ai_last_at: dict[str, datetime] = {}  # last study per ticker
@@ -1919,6 +1922,22 @@ class WeatherEngine:
                 logger.exception("AI watch failed; continuing")
             await asyncio.sleep(self.ws.ai_watch_seconds)
 
+    async def _chart_loop(self) -> None:
+        """Paper test: chart-reading Claude (chartbot.py), every 15 s."""
+        import os
+
+        import httpx
+
+        async with httpx.AsyncClient(follow_redirects=True) as http:
+            while self._running:
+                key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+                if key:
+                    try:
+                        await self.chart.cycle(http, key)
+                    except Exception:
+                        logger.exception("chart test cycle failed; continuing")
+                await asyncio.sleep(15)
+
     async def _ai_loop(self) -> None:
         import httpx
 
@@ -2736,6 +2755,9 @@ class WeatherEngine:
         if self.ws.ai:
             ai_task = asyncio.create_task(self._ai_loop(), name="ai")
             ai_watch_task = asyncio.create_task(self._ai_watch_loop(), name="ai-watch")
+        chart_task: asyncio.Task[None] | None = None
+        if self.ws.ai and self.ws.ai_chart:
+            chart_task = asyncio.create_task(self._chart_loop(), name="chart-test")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
@@ -2761,7 +2783,8 @@ class WeatherEngine:
                 await asyncio.sleep(self.ws.poll_interval)
         finally:
             self._running = False
-            for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task, ai_watch_task):
+            for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task, ai_watch_task,
+                         chart_task):  # fmt: skip
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):

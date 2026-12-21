@@ -89,11 +89,16 @@ a{color:var(--link)}.empty{color:var(--dim)}
 <div class=top><h1>🎯 AI chart analyst</h1><span id=mode class=badge>…</span></div>
 <div class=sub id=status>Loading…</div><div id=warn></div>
 <h2>Results</h2><div class=g id=tiles></div>
+<h2>📊 Chart-reading Claude (paper test)</h2><div class=sub>Claude looks at a picture of
+the chart and decides buy / wait / hold / sell itself. Paper only, same markets as the live bot.
+<a href="/chart.png" target=_blank>See the last chart it looked at</a></div>
+<div class=g id=ctiles></div><div id=clist></div>
 <h2>Markets</h2><div class=sub>Newest first. Each market shows every time Claude studied the
 charts and what the bot did.</div><div id=list></div>
 <p class=sub><a href="/download/trades.csv">Trades CSV</a> ·
 <a href="/download/settlements.csv">Settlements CSV</a> ·
-<a href="/download/ai.csv">AI calls CSV</a></p>
+<a href="/download/ai.csv">AI calls CSV</a> ·
+<a href="/download/chart.csv">Chart test CSV</a></p>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -113,6 +118,17 @@ $('warn').innerHTML=st.error?`<div class=warn>⚠️ ${esc(st.error)}</div>`:'';
 $('tiles').innerHTML=tile('Profit after fees',s.pnl_cents==null?'-':money(s.pnl_cents),s.pnl_cents>0?'pos':s.pnl_cents<0?'neg':'')+
 tile('Won – Lost',`${s.wins||0} – ${s.losses||0}`)+tile('Win rate',s.win_pct==null?'-':s.win_pct+'%')+
 tile('Bets',s.bets||0)+tile('Open now',s.open||0)+tile('Claude calls',(d.ai_board||{}).calls||0);
+const c=d.chart||{},cb=c.board||{};
+if(!c.on){$('ctiles').innerHTML='';$('clist').innerHTML='<div class=sub>Off.</div>';}else{
+$('ctiles').innerHTML=tile('Paper profit (after fees)',money(cb.pnl_cents||0),cb.pnl_cents>0?'pos':cb.pnl_cents<0?'neg':'')+
+tile('Won – Lost',`${cb.wins||0} – ${cb.losses||0}`)+tile('Open now',cb.open||0)+
+tile('Trades',cb.trades||0)+tile('Spent today',`$${((c.spent||0)/100).toFixed(2)}`)+
+tile('Live bot (real)',s.pnl_cents==null?'-':money(s.pnl_cents),s.pnl_cents>0?'pos':s.pnl_cents<0?'neg':'');
+$('clist').innerHTML=((c.status||{}).error?`<div class=warn>⚠️ ${esc(c.status.error)}</div>`:'')+
+(c.looks||[]).map(r=>`<div class=call><span class=tag>${esc(r.step)}</span>${ct(r.t)} · ${win(r.ticker)} · `+
+`${r.mins_left} min left · <b>${esc(r.action)}</b> (${Math.round(r.p_up)}% Up) → ${esc(r.did)}`+
+`<details><summary>Why</summary><div class=why>${esc(r.reasoning)}</div></details></div>`).join('')||
+'<div class=empty>No looks yet.</div>';}
 const ms=a.markets||[];
 $('list').innerHTML=ms.length?ms.map(m=>{
 const b=m.buy,res=m.result,p=m.pnl_cents;
@@ -125,7 +141,7 @@ const calls=m.calls.map(c=>{const act=c.action||'';const k=act.startsWith('bough
 return `<div class=call><span class=tag>${esc(c.step||'check')}</span>${ct(c.t)} · ${c.mins_left} min left · BTC ${c.price}<br>`+
 (c.p_up==null?'':`Claude: <b>${c.p_up>=50?Math.round(c.p_up)+'% Up':Math.round(100-c.p_up)+'% Down'}</b> · `)+`Kalshi Up ${c.up_ask??'-'}¢ / Down ${c.down_ask??'-'}¢<br>`+
 `<span class="act ${k}">→ ${esc(act||'')}</span><details><summary>Why</summary><div class=why>${esc(c.reasoning)}</div></details></div>`}).join('');
-return `<div class="m ${cls}">${head}${calls}</div>`}).join(''):'<div class=empty>No markets yet. Claude studies each Bitcoin market at 12, 8 and 4 minutes left.</div>';
+return `<div class="m ${cls}">${head}${calls}</div>`}).join(''):'<div class=empty>No markets yet. Claude studies each Bitcoin market at 10, 7 and 4 minutes left.</div>';
 }catch(e){$('status').textContent="Dashboard can't reach the bot: "+e}}
 r();setInterval(r,15000);
 </script></body></html>"""
