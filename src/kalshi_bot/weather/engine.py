@@ -1670,7 +1670,7 @@ class WeatherEngine:
         if stats["volume_x"] < ws.ai_quiet_volume_x and stats["gap"] < ws.ai_quiet_gap_dollars:
             return (f"quiet ({stats['volume_x']:.1f}x volume) and only "
                     f"${stats['gap']:.0f} from the target")  # fmt: skip
-        if conditions == "choppy":
+        if conditions == "choppy" and ws.ai_skip_claude_choppy:
             return "Claude says choppy"
         return ""
 

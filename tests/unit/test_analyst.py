@@ -538,8 +538,18 @@ def test_quiet_but_far_from_target_still_bets(tmp_path: Path,
     assert eng.ledger.signed_positions()
 
 
-def test_claude_says_choppy_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_claude_says_choppy_is_recorded_but_still_bets(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
+    asyncio.run(eng.ai_cycle(eng._chop_http))
+    row = list(eng.datalog.rows("ai"))[0]
+    assert row["conditions"] == "choppy" and row["action"].startswith("bought")
+
+
+def test_claude_says_choppy_no_bet_when_switched_on(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
+    eng.ws = eng.ws.model_copy(update={"ai_skip_claude_choppy": True})
     asyncio.run(eng.ai_cycle(eng._chop_http))
     row = list(eng.datalog.rows("ai"))[0]
     assert row["action"] == "no bet: choppy (Claude says choppy)" and row["conditions"] == "choppy"
