@@ -241,7 +241,8 @@ class WeatherEngine:
         self._ai_exited: set[str] = set()
         self._ai_seen: set[str] = set()
         self._ai_relooks: dict[str, int] = {}
-        self._ai_relook_now: set[str] = set()  # one bet per market, even after an exit
+        self._ai_relook_now: set[str] = set()
+        self._ai_peak: dict[str, int] = {}  # highest sell price of our side since last look  # one bet per market, even after an exit
         self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
@@ -1593,6 +1594,14 @@ class WeatherEngine:
             last = self._ai_last_at.get(m.ticker)
             watch = bool(holding) and self.ws.ai_exit_on_flip and (
                 last is None or (now - last).total_seconds() >= self.ws.ai_monitor_seconds)
+            drop = 0
+            if holding and self.ws.ai_drop_recheck_cents:
+                bid = self._ai_bid(m, holding[1])
+                peak = max(self._ai_peak.get(m.ticker, 0), bid)
+                self._ai_peak[m.ticker] = peak
+                drop = peak - bid
+                if drop >= self.ws.ai_drop_recheck_cents and self.ws.ai_exit_on_flip:
+                    watch = True  # price is falling fast: don't wait for the 2-minute recheck
             relook = m.ticker in self._ai_relook_now and not holding
             self._ai_relook_now.discard(m.ticker)
             if not (due or watch or relook) or secs < 30:
@@ -1625,7 +1634,10 @@ class WeatherEngine:
             first = m.ticker not in self._ai_seen
             self._ai_seen.add(m.ticker)
             if holding:
-                row["step"] = "recheck (holding)"
+                self._ai_peak[m.ticker] = self._ai_bid(m, holding[1])  # start fresh
+                row["step"] = (f"fast recheck (fell {drop}c)"
+                               if drop >= max(self.ws.ai_drop_recheck_cents, 1)
+                               else "recheck (holding)")  # fmt: skip
                 row["action"] = await self._ai_maybe_exit(m, holding, call.p_up)
             else:
                 row["step"] = "fresh look" if relook else ("first look" if first else "check")

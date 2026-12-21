@@ -136,10 +136,22 @@ class Charts:
     m15: list[Candle]
     h1: list[Candle]
     h4: list[Candle] = field(default_factory=list)
+    live: float | None = None  # price right now (the minute still forming)
 
     @property
     def price(self) -> float:
-        return self.m1[-1].c
+        return self.live if self.live else self.m1[-1].c
+
+
+async def fetch_live(http: Any, asset: str) -> float | None:
+    """Latest trade price from Coinbase (not just the last finished minute)."""
+    try:
+        resp = await http.get(COINBASE.format(p=PRODUCTS[asset]).replace("/candles", "/ticker"),
+                              timeout=5.0)  # fmt: skip
+        p = float(resp.json()["price"])
+        return p if p > 0 else None
+    except Exception:  # noqa: BLE001 - fall back to the last finished candle
+        return None
 
 
 async def gather(http: Any, asset: str, now: datetime) -> Charts:
@@ -148,7 +160,8 @@ async def gather(http: Any, asset: str, now: datetime) -> Charts:
     h1 = await fetch_candles(http, asset, 3600, 300, now)
     if not m1:
         raise RuntimeError("no 1-minute candles")
-    return Charts(asset, m1, m15, h1, group(h1, 14400))
+    live = await fetch_live(http, asset)  # last, so it's as fresh as possible
+    return Charts(asset, m1, m15, h1, group(h1, 14400), live)
 
 
 SYSTEM = """You are an experienced short-term crypto trader. You are looking at \
@@ -176,8 +189,9 @@ def build_prompt(ch: Charts, now: datetime, target: float, secs_left: float,
     parts = [
         f"Asset: {ch.asset}. Now: {now:%Y-%m-%d %H:%M:%S} UTC.",
         f"Kalshi market: finishes Up if {ch.asset} is above {target:.2f} at the end, "
-        f"{secs_left / 60:.1f} minutes from now. Current price {ch.price:.2f} "
-        f"({ch.price - target:+.2f} vs target).",
+        f"{secs_left / 60:.1f} minutes from now. LIVE price right now: {ch.price:.2f} "
+        f"({ch.price - target:+.2f} vs target). The last finished 1-minute candle closed at "
+        f"{ch.m1[-1].c:.2f}; use the live price for where BTC is now.",
         f"Kalshi prices: Up costs {up_ask}c, Down costs {down_ask}c "
         "(do NOT copy these; give your own read).",
         f"Today's VWAP: {vw_txt}.",

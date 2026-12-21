@@ -179,13 +179,17 @@ class WeatherSettings(BaseModel):
         default=5.0, ge=0, le=50, description="Skip when Claude is this close to 50/50 "
         "(e.g. 5 = needs 55%+ one way).",
     )
+    ai_drop_recheck_cents: int = Field(
+        default=20, ge=0, description="While holding: if our side's price falls this much "
+        "from its high, Claude rechecks right away (0 = off).",
+    )
     ai_monitor_seconds: float = Field(
         default=120.0, gt=0, description="While holding a bet, Claude restudies the charts "
         "this often and the bot sells if its read flips.",
     )
     ai_exit_on_flip: bool = Field(default=True, description="Sell when Claude's read flips.")
     ai_take_profit: int = Field(
-        default=98, ge=0, le=99, description="Sell once our side can be sold for this many "
+        default=95, ge=0, le=99, description="Sell once our side can be sold for this many "
         "cents or more (0 = off, hold to the end).",
     )
     ai_stale_cents: int = Field(
