@@ -193,7 +193,7 @@ class WeatherSettings(BaseModel):
         default=60.0, gt=0, description="Chart test: look again this often while holding."
     )
     ai_chart_budget_cents: int = Field(
-        default=500, ge=0, description="Chart test: most to spend on Claude per day."
+        default=2_500, ge=0, description="Claude-in-charge: most to spend on Claude per day."
     )
     ai_skip_claude_choppy: bool = Field(
         default=True, description="Skip when Claude labels the market choppy (as overnight "

@@ -571,7 +571,8 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             if path in ("/", "/index.html"):
                 ws = self.engine.ws
-                ai_only = ws.ai and not (ws.weather or ws.sure or ws.fifteen or ws.prices)
+                ai_only = (ws.ai or ws.ai_chart) and not (
+                    ws.weather or ws.sure or ws.fifteen or ws.prices)
                 page = AI_PAGE if ai_only else (HTML if (ws.weather or ws.sure or ws.ai) else PAGE)
                 return self._send(page.encode(), "text/html; charset=utf-8")
             if path == "/classic":

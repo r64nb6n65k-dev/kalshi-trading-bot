@@ -31,29 +31,24 @@ from kalshi_bot.weather.sure import ends_at
 
 logger = logging.getLogger(__name__)
 
-SYSTEM = """You are an experienced short-term crypto trader looking at a live chart \
-of Bitcoin (image) while trading a Kalshi 15-minute market: it pays out if Bitcoin \
-finishes ABOVE the blue dashed TARGET line at the end of the window (Up), or \
-below it (Down). Read the chart the way a trader would: trend on the 1-minute, \
-15-minute and 1-hour panels, support and resistance, wicks and rejections, \
-VWAP and its bands, volume surges and fades, momentum and reversals. Make your \
-own call.
+SYSTEM = """You are the trader. Your goal is to make money trading Kalshi's \
+15-minute Bitcoin markets. Each market pays $1 per contract if Bitcoin finishes \
+ABOVE the blue dashed TARGET line at the end of the window (Up) or below it (Down); \
+contracts cost between 1c and 99c and can be sold back at any time at the current \
+price.
 
-Picking a side (no position): your job is to PREDICT THE WINNER. Answer BUY_UP if \
-you think it finishes above the target, BUY_DOWN if below. Do NOT skip because the \
-price looks expensive or "the market already agrees": the bot handles prices and \
-caps them itself. Answer WAIT only when it is truly a toss-up (about 45-55%) or the \
-chart gives no read.
-
-Holding a position: decide HOLD or SELL. Here Kalshi's price matters: a fast move \
-of your side's price against you is real information, not noise.
+You see a picture of the chart (1-minute candles with the live price, the target, \
+VWAP and bands, volume, plus 15-minute and 1-hour panels), Kalshi's current prices \
+and how they've moved, what you're holding and what you paid, and your own track \
+record so far. You decide everything: whether to trade at all, which side, when to \
+get in, when to take profit, when to cut a loss. Think it through like an \
+experienced trader and learn from your record.
 
 Reply with ONLY a JSON object:
 {"action": "BUY_UP" | "BUY_DOWN" | "WAIT" | "HOLD" | "SELL",
  "p_up": <0-100, your chance it finishes above the target>,
  "reasoning": "<2-5 plain sentences a beginner can follow>"}
-When you hold no position answer BUY_UP, BUY_DOWN or WAIT. When you hold one, \
-answer HOLD or SELL."""
+With no position: BUY_UP, BUY_DOWN or WAIT. Holding: HOLD or SELL."""
 
 
 @dataclass(slots=True)
@@ -184,30 +179,12 @@ class ChartTrader:
         self.path[t] = self.path[t][-80:]
         h = self.hold.get(t)
 
-        # take profit at 95c+ on the live book (no Claude needed)
-        if h is not None:
-            q = await self._book(t, h.side)
-            if q and q[1] >= ws.ai_take_profit:
-                self._close(t, h, q[1], f"take profit at {q[1]}c", "sell")
-                return
-
         if secs < 30:
-            return
-        if h is None:
-            if t in self.done:
-                return
-            due = [c for c in ws.ai_check_minutes_left
-                   if secs <= c * 60 and (t, c) not in self.looked]  # fmt: skip
-            if not due:
-                return
-            for c in due:
-                self.looked.add((t, c))
-            step = "check" if t in self.last_look else "first look"
-        else:
-            last = self.last_look.get(t)
-            if last is not None and (now - last).total_seconds() < ws.ai_chart_hold_seconds:
-                return
-            step = "holding"
+            return  # too late to trade this one
+        last = self.last_look.get(t)
+        if last is not None and (now - last).total_seconds() < ws.ai_chart_hold_seconds:
+            return  # Claude looks once a minute
+        step = "holding" if h is not None else ("look" if t in self.last_look else "first look")
         if self.spent_today(now) >= ws.ai_chart_budget_cents:
             self.status["error"] = "Chart test daily budget used; back tomorrow."
             return
@@ -247,18 +224,56 @@ class ChartTrader:
         if path:
             lines.append("Kalshi Up price over the last few minutes (time, bid/ask): "
                          + ", ".join(f"{a} {b}/{c}" for a, b, c in path))  # fmt: skip
+        n = self.e.ws.sure_contracts
         if h is None:
-            lines.append("You hold NO position. Pick the likely winner: BUY_UP or BUY_DOWN "
-                         "(WAIT only if it's a true toss-up).")
+            for name, ask_ in (("Up", up_ask), ("Down", down_ask)):
+                if ask_:
+                    lines.append(f"Buying {n} {name} at about {ask_}c: if {name} wins you collect "
+                                 f"{100 - ask_}c a contract (${n * (100 - ask_) / 100:.2f}); if it "
+                                 f"loses you lose up to {ask_}c a contract "
+                                 f"(${n * ask_ / 100:.2f}).")  # fmt: skip
+            lines.append("You hold NO position. Answer BUY_UP, BUY_DOWN or WAIT.")
         else:
             side = "Up" if h.side is Side.YES else "Down"
+            now_bid = (up_ask - 1 if h.side is Side.YES and up_ask else
+                       down_ask - 1 if down_ask else None)  # fmt: skip
             lines.append(
                 f"You HOLD {h.n} {side} contracts bought at {h.price}c at {h.t[11:19]} UTC "
                 f"(you then gave Up {h.p_up:.0f}%). Earlier reads: "
-                + (" | ".join(h.reasons[-3:]) or "none")
-                + ". Answer HOLD or SELL."
+                + (" | ".join(h.reasons[-3:]) or "none") + "."
             )
+            if now_bid:
+                lines.append(f"Selling now gets about {now_bid}c a contract "
+                             f"(${h.n * (now_bid - h.price) / 100:+.2f} on this trade). Holding to "
+                             f"the end pays {100 - h.price}c a contract more if {side} wins, or "
+                             f"loses {h.price}c a contract if it doesn't.")  # fmt: skip
+            lines.append("Answer HOLD or SELL.")
+        lines.append("Your track record so far: " + self.record())
         return "\n".join(lines)
+
+    def record(self) -> str:
+        """Plain-English scorecard of this trader's own closed trades."""
+        rows = list(self.e.datalog.rows("chart_trade"))
+        entry: dict[str, int] = {}
+        done: list[tuple[int, int]] = []  # (entry price, pnl)
+        for r in rows:
+            t = str(r.get("ticker"))
+            if r.get("kind") == "buy":
+                entry[t] = int(r.get("price") or 0)
+            elif r.get("kind") in ("sell", "settle") and t in entry:
+                done.append((entry.pop(t), int(r.get("pnl") or 0)))
+        if not done:
+            return "no closed trades yet."
+        def part(label: str, xs: list[tuple[int, int]]) -> str:
+            w = sum(1 for _, p in xs if p > 0)
+            return f"{label}: {w} won, {len(xs) - w} lost, ${sum(p for _, p in xs) / 100:+.2f}"
+        out = [part(f"last {len(done[-30:])} trades", done[-30:])]
+        for lo, hi, name in ((0, 60, "bought under 60c"), (60, 80, "bought 60-79c"),
+                             (80, 100, "bought 80c+")):  # fmt: skip
+            xs = [d for d in done if lo <= d[0] < hi]
+            if xs:
+                out.append(part(name, xs))
+        return "; ".join(out) + " (after fees)."
 
     async def _act(self, t: str, h: Hold | None, data: dict[str, Any]) -> str:
         ws, act = self.e.ws, data["action"]
@@ -279,11 +294,8 @@ class ChartTrader:
         ask_ = q[0] if q else None
         if not ask_:
             return "wanted to buy, nobody selling"
-        if ask_ > ws.ai_max_price:
-            return f"wanted to buy, but {ask_}c is over {ws.ai_max_price}c"
         n = ws.sure_contracts
         self.hold[t] = Hold(side, n, ask_, self.e.now_fn().isoformat(), data["p_up"])
-        self.done.add(t)
         self.e.datalog.write("chart_trade", kind="buy", ticker=t, side=side.value, n=n,
                              price=ask_, p_up=data["p_up"], pnl=0, why=act)  # fmt: skip
         return f"bought {'Up' if side is Side.YES else 'Down'} @{ask_}c (paper)"

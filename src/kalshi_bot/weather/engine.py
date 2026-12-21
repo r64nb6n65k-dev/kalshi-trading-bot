@@ -2756,7 +2756,7 @@ class WeatherEngine:
             ai_task = asyncio.create_task(self._ai_loop(), name="ai")
             ai_watch_task = asyncio.create_task(self._ai_watch_loop(), name="ai-watch")
         chart_task: asyncio.Task[None] | None = None
-        if self.ws.ai and self.ws.ai_chart:
+        if self.ws.ai_chart:
             chart_task = asyncio.create_task(self._chart_loop(), name="chart-test")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
