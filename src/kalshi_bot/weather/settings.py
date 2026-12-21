@@ -200,6 +200,10 @@ class WeatherSettings(BaseModel):
         "this often and the bot sells if its read flips.",
     )
     ai_exit_on_flip: bool = Field(default=True, description="Sell when Claude's read flips.")
+    ai_watch_seconds: float = Field(
+        default=2.0, gt=0, description="How often the take-profit watcher reads Kalshi's "
+        "live order book for open AI bets (separate from Claude's studies).",
+    )
     ai_take_profit: int = Field(
         default=95, ge=0, le=99, description="Sell once our side can be sold for this many "
         "cents or more (0 = off, hold to the end).",

@@ -242,7 +242,12 @@ class WeatherEngine:
         self._ai_seen: set[str] = set()
         self._ai_relooks: dict[str, int] = {}
         self._ai_relook_now: set[str] = set()
-        self._ai_peak: dict[str, int] = {}  # highest sell price of our side since last look  # one bet per market, even after an exit
+        self._ai_peak: dict[str, int] = {}  # highest sell price of our side since last look
+        self._ai_mkt: dict[str, Market] = {}  # latest market details per ticker
+        self._ai_fast: set[str] = set()  # watcher saw a big drop: recheck now
+        self._ai_fast_drop: dict[str, int] = {}
+        self._ai_sell_lock = asyncio.Lock()
+        self._ai_wake: asyncio.Event | None = None  # one bet per market, even after an exit
         self._universe_at = -1e9
         self.price_status: dict[str, Any] = {}
         self.fifteen_plans: dict[str, Plan] = {}
@@ -1591,6 +1596,7 @@ class WeatherEngine:
                     holding = self._sure_open.get(m.ticker)
                     if not holding:
                         continue
+            self._ai_mkt[m.ticker] = m
             last = self._ai_last_at.get(m.ticker)
             watch = bool(holding) and self.ws.ai_exit_on_flip and (
                 last is None or (now - last).total_seconds() >= self.ws.ai_monitor_seconds)
@@ -1600,8 +1606,11 @@ class WeatherEngine:
                 peak = max(self._ai_peak.get(m.ticker, 0), bid)
                 self._ai_peak[m.ticker] = peak
                 drop = peak - bid
+                if m.ticker in self._ai_fast:  # the 2-second watcher saw the drop
+                    drop = max(drop, self._ai_fast_drop.get(m.ticker, 0))
                 if drop >= self.ws.ai_drop_recheck_cents and self.ws.ai_exit_on_flip:
                     watch = True  # price is falling fast: don't wait for the 2-minute recheck
+            self._ai_fast.discard(m.ticker)
             relook = m.ticker in self._ai_relook_now and not holding
             self._ai_relook_now.discard(m.ticker)
             if not (due or watch or relook) or secs < 30:
@@ -1753,6 +1762,13 @@ class WeatherEngine:
 
     async def _ai_sell(self, m: Market, holding: tuple[str, Side, int, int], why: str,
                        short: str, floor: int = 1) -> str:  # fmt: skip
+        async with self._ai_sell_lock:  # the watcher and the main loop never both sell
+            if self._sure_open is None or self._sure_open.get(m.ticker) != holding:
+                return f"{short}: already sold"
+            return await self._ai_sell_now(m, holding, why, short, floor)
+
+    async def _ai_sell_now(self, m: Market, holding: tuple[str, Side, int, int], why: str,
+                           short: str, floor: int) -> str:  # fmt: skip
         mode, side, n, cost = holding
         bid = self._ai_bid(m, side)
         if not bid:
@@ -1808,16 +1824,70 @@ class WeatherEngine:
                 self.datalog.write("ai_result", ticker=t, result=m.result)
                 del self._ai_tickers[t]
 
+    async def ai_watch(self) -> None:
+        """Every 2 s: read the live order book for each open AI bet. Take profit the
+        moment our side can be sold for 95c+, and flag a fast recheck on a 20c drop.
+        Runs on its own, so a slow Claude call never delays it."""
+        if not self._sure_open:
+            return
+        for t, holding in list(self._sure_open.items()):
+            m = self._ai_mkt.get(t)
+            if m is None or not is_fifteen(t):
+                continue
+            side = holding[1]
+            try:
+                q = book_quotes(await self.client.get_orderbook(t), side)
+            except Exception as exc:  # noqa: BLE001
+                logger.info("AI watch: order book %s failed: %s", t, exc)
+                continue
+            if not q:
+                continue
+            bid = q[2]
+            live = m.model_copy(update=(
+                {"yes_bid": bid} if side is Side.YES else {"yes_ask": 100 - bid if bid else None}
+            ))  # fmt: skip
+            act = await self._ai_take_profit(live, holding)
+            if act:
+                end = ends_at(live)
+                secs = ((end - self.now_fn()).total_seconds()) if end else 0
+                self.datalog.write("ai", ticker=t, asset="BTC", step="price check",
+                                   mins_left=round(secs / 60, 1), target=m.floor_strike,
+                                   up_ask=live.yes_ask, down_ask=None, action=act,
+                                   reasoning="Our side reached the take-profit price "
+                                   "(live order book).", cost_cents=0)  # fmt: skip
+                continue
+            if self.ws.ai_drop_recheck_cents:
+                peak = max(self._ai_peak.get(t, 0), bid)
+                self._ai_peak[t] = peak
+                if peak - bid >= self.ws.ai_drop_recheck_cents and t not in self._ai_fast:
+                    self._ai_fast.add(t)
+                    self._ai_fast_drop[t] = peak - bid
+                    if self._ai_wake is not None:
+                        self._ai_wake.set()  # wake the main loop now, not in 15 s
+
+    async def _ai_watch_loop(self) -> None:
+        while self._running:
+            try:
+                await self.ai_watch()
+            except Exception:
+                logger.exception("AI watch failed; continuing")
+            await asyncio.sleep(self.ws.ai_watch_seconds)
+
     async def _ai_loop(self) -> None:
         import httpx
 
+        self._ai_wake = asyncio.Event()
         async with httpx.AsyncClient(follow_redirects=True) as http:
             while self._running:
                 try:
                     await self.ai_cycle(http)
                 except Exception:
                     logger.exception("AI analyst cycle failed; continuing")
-                await asyncio.sleep(15)
+                try:
+                    await asyncio.wait_for(self._ai_wake.wait(), timeout=15)
+                except (TimeoutError, asyncio.TimeoutError):
+                    pass
+                self._ai_wake.clear()
 
     async def _sure_loop(self) -> None:
         while self._running:
@@ -2616,8 +2686,10 @@ class WeatherEngine:
         if self.ws.sure:
             sure_task = asyncio.create_task(self._sure_loop(), name="sure")
         ai_task: asyncio.Task[None] | None = None
+        ai_watch_task: asyncio.Task[None] | None = None
         if self.ws.ai:
             ai_task = asyncio.create_task(self._ai_loop(), name="ai")
+            ai_watch_task = asyncio.create_task(self._ai_watch_loop(), name="ai-watch")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
@@ -2643,7 +2715,7 @@ class WeatherEngine:
                 await asyncio.sleep(self.ws.poll_interval)
         finally:
             self._running = False
-            for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task):
+            for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task, ai_watch_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
