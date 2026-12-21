@@ -184,11 +184,6 @@ class WeatherSettings(BaseModel):
         "from its high, Claude rechecks right away (0 = off).",
     )
     ai_skip_chop: bool = Field(default=True, description="No new bets in choppy markets.")
-    ai_skip_claude_choppy: bool = Field(
-        default=False, description="Also skip when Claude labels the market choppy. Off: on "
-        "Dec 20-21 overnight Claude's first lean was right in 15 of 17 markets it called "
-        "choppy. The label is still recorded.",
-    )
     ai_min_efficiency: float = Field(
         default=0.0, ge=0, le=1, description="Off by default: on 250 recorded markets the "
         "side ahead won MORE often when the last 30 minutes went nowhere (80%) than in "
@@ -199,13 +194,6 @@ class WeatherSettings(BaseModel):
     )
     ai_quiet_gap_dollars: float = Field(
         default=40.0, ge=0, description="...and price is within this many dollars of target."
-    )
-    ai_fast_cooldown_seconds: float = Field(
-        default=30.0, ge=0, description="At most one fast recheck this often per bet."
-    )
-    ai_exit_lean: float = Field(
-        default=10.0, ge=0, le=50, description="Sell on a flipped read only when Claude is "
-        "at least 50 + this % the other way (10 = 60%).",
     )
     ai_monitor_seconds: float = Field(
         default=120.0, gt=0, description="While holding a bet, Claude restudies the charts "

@@ -454,6 +454,27 @@ def test_at_most_two_fresh_looks_per_market(tmp_path: Path,
     assert "fresh look" not in list(eng.datalog.rows("ai"))[-1]["action"]
 
 
+def test_fast_recheck_when_our_price_falls_20c(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """Dec 20, 8:07-8:11 PM: Down went 95c -> 32c between 2-minute rechecks."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.client.m15 = _market(yb=30, ya=32)  # Down 70c
+    http = FlipHttp([30, 30, 80])
+    asyncio.run(eng.ai_cycle(http))  # bought Down
+    assert eng.ledger.signed_positions()
+    eng.client.m15 = _market(yb=6, ya=8)  # Down can be sold at 92c (under 95: no take profit)
+    eng.now_fn = lambda: NOW + timedelta(seconds=15)
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 1  # no reason to look yet
+    eng.client.m15 = _market(yb=67, ya=69)  # 15 s later Down sells for 31c: fell 61c
+    eng.now_fn = lambda: NOW + timedelta(seconds=30)
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 2  # rechecked at once, not after 2 minutes
+    row = list(eng.datalog.rows("ai"))[-1]
+    assert row["step"] == "fast recheck (fell 61c)"
+
+
 def test_claude_gets_the_live_price_not_a_minute_old_close(tmp_path: Path,
                                                            monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
@@ -517,18 +538,8 @@ def test_quiet_but_far_from_target_still_bets(tmp_path: Path,
     assert eng.ledger.signed_positions()
 
 
-def test_claude_says_choppy_is_recorded_but_still_bets(tmp_path: Path,
-                                                       monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+def test_claude_says_choppy_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
-    asyncio.run(eng.ai_cycle(eng._chop_http))
-    row = list(eng.datalog.rows("ai"))[0]
-    assert row["conditions"] == "choppy" and row["action"].startswith("bought")
-
-
-def test_claude_says_choppy_no_bet_when_switched_on(tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
-    eng = _chop_eng(tmp_path, monkeypatch, [], conditions="choppy", price_vs_target=150)
-    eng.ws = eng.ws.model_copy(update={"ai_skip_claude_choppy": True})
     asyncio.run(eng.ai_cycle(eng._chop_http))
     row = list(eng.datalog.rows("ai"))[0]
     assert row["action"] == "no bet: choppy (Claude says choppy)" and row["conditions"] == "choppy"
@@ -582,7 +593,6 @@ def test_watcher_takes_profit_from_the_live_book_without_waiting(
 def test_watcher_spots_a_fast_drop_and_wakes_claude(tmp_path: Path,
                                                     monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     eng = _holding_eng(tmp_path, monkeypatch)
-    eng.now_fn = lambda: NOW + timedelta(seconds=31)  # past the 30 s fast-recheck cooldown
     eng.book = {"yes": [[85, 100]], "no": [[13, 100]]}
     asyncio.run(eng.ai_watch())
     eng.book = {"yes": [[60, 100]], "no": [[38, 100]]}  # fell 25c within seconds
@@ -595,7 +605,7 @@ def test_watcher_spots_a_fast_drop_and_wakes_claude(tmp_path: Path,
     asyncio.run(go())
     assert "KXBTC15M-26DEC201345-45" in eng._ai_fast
     http = FakeHttp(70)
-    eng.now_fn = lambda: NOW + timedelta(seconds=40)  # long before the 2-minute recheck
+    eng.now_fn = lambda: NOW + timedelta(seconds=20)  # long before the 2-minute recheck
     asyncio.run(eng.ai_cycle(http))
     assert len(http.prompts) == 1
     assert list(eng.datalog.rows("ai"))[-1]["step"].startswith("fast recheck (fell 2")
@@ -626,33 +636,3 @@ def test_dec21_5am_sell_uses_the_live_book_and_fills_first_try(
     sell = eng.client.sent[-1]
     assert sell.action.value == "sell" and sell.no_price == 45  # live bid 50 - 5
     assert list(eng.datalog.rows("ai"))[-1]["action"].startswith("SOLD @")
-
-
-def test_flip_exit_needs_60_percent_the_other_way(tmp_path: Path,
-                                                  monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
-    eng = _eng(tmp_path)
-    http = FlipHttp([70, 56, 58, 61])  # Up, then 56% / 58% Down (hold), then 61% Down (sell)
-    t = NOW - timedelta(minutes=2)
-    eng.now_fn = lambda: t
-    asyncio.run(eng.ai_cycle(http))
-    for i, secs in enumerate((125, 250, 375)):
-        eng.now_fn = lambda secs=secs: t + timedelta(seconds=secs)
-        http.reads = [70, 44, 42, 39]
-        asyncio.run(eng.ai_cycle(http))
-        held = bool(eng.ledger.signed_positions())
-        assert held == (i < 2)
-    acts = [r["action"] for r in eng.datalog.rows("ai")]
-    assert acts[1] == acts[2] == "held: read still the same way" and acts[3].startswith("SOLD")
-
-
-def test_fast_recheck_at_most_every_30s(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    eng = _holding_eng(tmp_path, monkeypatch)
-    http = FakeHttp(70)
-    for i in range(8):  # price stays 30c under its high for 40 s
-        eng.now_fn = lambda i=i: NOW + timedelta(seconds=31 + 5 * i)
-        eng.book = {"yes": [[85, 100]], "no": [[13, 100]]} if i == 0 else \
-            {"yes": [[55, 100]], "no": [[43, 100]]}
-        asyncio.run(eng.ai_watch())
-        asyncio.run(eng.ai_cycle(http))
-    assert len(http.prompts) == 1  # one fast recheck, not one every 5 seconds
