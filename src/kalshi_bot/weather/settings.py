@@ -184,6 +184,15 @@ class WeatherSettings(BaseModel):
         "from its high, Claude rechecks right away (0 = off).",
     )
     ai_skip_chop: bool = Field(default=True, description="No new bets in choppy markets.")
+    ai_skip_claude_choppy: bool = Field(
+        default=False, description="Also skip when Claude labels the market choppy (off: "
+        "Claude's lean was right in 15 of 17 such markets overnight Dec 20-21 and 3 of 3 the "
+        "morning after). Your quiet + near-target rule stays on.",
+    )
+    ai_sell_tries: int = Field(
+        default=4, ge=1, le=10, description="Live sells: confirm with Kalshi after each try "
+        "and sell again until the position is really gone.",
+    )
     ai_min_efficiency: float = Field(
         default=0.0, ge=0, le=1, description="Off by default: on 250 recorded markets the "
         "side ahead won MORE often when the last 30 minutes went nowhere (80%) than in "

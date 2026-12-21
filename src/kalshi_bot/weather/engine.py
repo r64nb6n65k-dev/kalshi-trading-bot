@@ -1670,7 +1670,7 @@ class WeatherEngine:
         if stats["volume_x"] < ws.ai_quiet_volume_x and stats["gap"] < ws.ai_quiet_gap_dollars:
             return (f"quiet ({stats['volume_x']:.1f}x volume) and only "
                     f"${stats['gap']:.0f} from the target")  # fmt: skip
-        if conditions == "choppy":
+        if conditions == "choppy" and ws.ai_skip_claude_choppy:
             return "Claude says choppy"
         return ""
 
@@ -1767,53 +1767,88 @@ class WeatherEngine:
                 return f"{short}: already sold"
             return await self._ai_sell_now(m, holding, why, short, floor)
 
+    async def _ai_held(self, ticker: str, side: Side) -> int | None:
+        """Contracts of ``side`` Kalshi says we really hold (None = couldn't check)."""
+        try:
+            live = await self.client.get_positions(ticker=ticker)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("AI sell check: positions lookup failed: %s", exc)
+            return None
+        pos = sum(p.position for p in live if p.ticker == ticker)
+        return max(pos, 0) if side is Side.YES else max(-pos, 0)
+
     async def _ai_sell_now(self, m: Market, holding: tuple[str, Side, int, int], why: str,
                            short: str, floor: int) -> str:  # fmt: skip
+        """Sell, then confirm with Kalshi that the contracts are really gone; if not,
+        sell again (up to 4 tries) so a failed sell can never ride to zero unnoticed."""
         mode, side, n, cost = holding
-        bid = self._ai_bid(m, side)
-        try:  # the market summary can lag; sell against the live order book
-            q = book_quotes(await self.client.get_orderbook(m.ticker), side)
-            if q:
-                bid = q[2]
-        except Exception as exc:  # noqa: BLE001
-            logger.info("AI sell: order book read failed, using summary: %s", exc)
-        if not bid:
-            return f"{short}, but no buyer on Kalshi"
-        price = bid if mode == "paper" else max(floor, bid - self.ws.order_bail_slip)
-        d = Decision(
-            order=OrderRequest(
-                ticker=m.ticker, action=Action.SELL, side=side, count=n, type=OrderType.LIMIT,
-                yes_price=price if side is Side.YES else None,
-                no_price=price if side is Side.NO else None,
-                time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL, exchange_index=m.exchange_index,
-            ),  # fmt: skip
-            reason=f"AI exit [AI analyst]: {why} - sold at {price}c",
-            kind="ai", p_model=None, p_used=None, edge=None, price=price,
-        )
-        saved = self.mode
-        if mode == "paper":
-            self.mode = "paper"
-        try:
-            positions, _, _ = await self._account()
-            filled, got = await self._execute(d, positions, m.event_ticker or m.ticker,
-                                              check_risk=False)  # fmt: skip
-        finally:
-            self.mode = saved
-        if not filled:
-            return f"{short}, sell didn't fill"
+        remaining, proceeds, last_got = n, 0, 0
+        tries = 1 if mode == "paper" else self.ws.ai_sell_tries
+        for attempt in range(tries):
+            bid = self._ai_bid(m, side)
+            try:  # the market summary can lag; sell against the live order book
+                q = book_quotes(await self.client.get_orderbook(m.ticker), side)
+                if q:
+                    bid = q[2]
+            except Exception as exc:  # noqa: BLE001
+                logger.info("AI sell: order book read failed, using summary: %s", exc)
+            if not bid:
+                break
+            slip = self.ws.order_bail_slip * (attempt + 1)
+            price = bid if mode == "paper" else max(floor, bid - slip)
+            d = Decision(
+                order=OrderRequest(
+                    ticker=m.ticker, action=Action.SELL, side=side, count=remaining,
+                    type=OrderType.LIMIT, yes_price=price if side is Side.YES else None,
+                    no_price=price if side is Side.NO else None,
+                    time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+                    exchange_index=m.exchange_index,
+                ),  # fmt: skip
+                reason=f"AI exit [AI analyst]: {why} - sold at {price}c"
+                + (f" (try {attempt + 1})" if attempt else ""),
+                kind="ai", p_model=None, p_used=None, edge=None, price=price,
+            )
+            saved = self.mode
+            if mode == "paper":
+                self.mode = "paper"
+            try:
+                positions, _, _ = await self._account()
+                filled, got = await self._execute(d, positions, m.event_ticker or m.ticker,
+                                                  check_risk=False)  # fmt: skip
+            finally:
+                self.mode = saved
+            sold = filled
+            if mode == "live":
+                held = await self._ai_held(m.ticker, side)
+                if held is not None:
+                    sold = max(0, remaining - held)
+                    if sold != filled:
+                        msg = (f"sell reported {filled} filled but Kalshi shows {held} "
+                               f"still held")  # fmt: skip
+                        logger.error("AI SELL CHECK %s: %s", m.ticker, msg)
+                        self.datalog.write("order_error", ticker=m.ticker, reason=msg)
+            if sold:
+                proceeds += sold * (got or price)
+                last_got = got or price
+                remaining -= sold
+            if remaining <= 0:
+                break
+        sold_total = n - remaining
+        if not sold_total:
+            return f"{short}, sell didn't fill (still holding {n})"
         assert self._sure_open is not None
-        sell_fee = fee_cents(got, filled, self.ws.fee_rate)
-        pnl = filled * got - cost * filled // n - sell_fee
-        left = n - filled
-        if left:
-            self._sure_open[m.ticker] = (mode, side, left, cost - cost * filled // n)
+        sell_fee = fee_cents(last_got, sold_total, self.ws.fee_rate)
+        pnl = proceeds - cost * sold_total // n - sell_fee
+        if remaining:
+            self._sure_open[m.ticker] = (mode, side, remaining, cost - cost * sold_total // n)
         else:
             del self._sure_open[m.ticker]
             self._ai_exited.add(m.ticker)
-        logger.warning("AI SELL %s (%s): %d %s @%dc | pnl %+dc", m.ticker, short, filled,
-                       side.value, got, pnl)  # fmt: skip
+        logger.warning("AI SELL %s (%s): %d %s @%dc | pnl %+dc | still held %d", m.ticker,
+                       short, sold_total, side.value, last_got, pnl, remaining)  # fmt: skip
         self.datalog.write("settle", ticker=m.ticker, result="sold", pnl=pnl)
-        return f"SOLD @{got}c: {short}"
+        avg = proceeds // sold_total
+        return f"SOLD @{avg}c: {short}" + (f" ({remaining} still held)" if remaining else "")
 
     async def _ai_results(self) -> None:
         """Record how each market Claude called finished (for the scoreboard)."""
