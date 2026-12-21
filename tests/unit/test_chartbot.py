@@ -61,10 +61,12 @@ def test_sends_a_chart_picture_and_buys_what_claude_picks(tmp_path: Path,
     content = http.bodies[0]["messages"][0]["content"]
     img = base64.b64decode(content[0]["source"]["data"])
     assert content[0]["type"] == "image" and img[:8] == b"\x89PNG\r\n\x1a\n"
-    assert "You hold NO position" in content[1]["text"] and "Target" in content[1]["text"]
+    facts = content[1]["text"]
+    assert "You hold NO position" in facts and "Target" in facts
+    assert "Buying 10 Up at about 60c: if Up wins you collect 40c a contract" in facts
+    assert "Your track record so far: no closed trades yet." in facts
     system = http.bodies[0]["system"]
-    assert "PREDICT THE WINNER" in system and "Do NOT skip because the" in system
-    assert "WAIT only if it's a true toss-up" in content[1]["text"]
+    assert "You decide everything" in system and "make money" in system
     row = list(eng.datalog.rows("chart"))[0]
     assert row["action"] == "BUY_UP" and row["did"] == "bought Up @60c (paper)"
     assert row["step"] == "first look" and row["cost_cents"] > 0
@@ -89,23 +91,31 @@ def test_holding_it_knows_the_trade_and_can_sell(tmp_path: Path,
     _run(eng, http, timedelta(seconds=122))
     facts = http.bodies[2]["messages"][0]["content"][1]["text"]
     assert "Earlier reads: HOLD 35% Up" in facts
+    assert "Selling now gets about" in facts and "Your track record so far" in facts
     sold = [r for r in eng.datalog.rows("chart_trade") if r["kind"] == "sell"][0]
     assert sold["price"] == 33 and sold["pnl"] < 0
     assert list(eng.datalog.rows("chart"))[-1]["did"].startswith("sold @33c")
-    # one trade per market: no new buy on this market
-    _run(eng, http, timedelta(seconds=200))
-    assert len([r for r in eng.datalog.rows("chart_trade") if r["kind"] == "buy"]) == 1
+    # it may trade the same market again: its own call
+    _run(eng, ChartHttp([("BUY_UP", 70)]), timedelta(seconds=200))
+    assert len([r for r in eng.datalog.rows("chart_trade") if r["kind"] == "buy"]) == 2
+    rec = eng.chart.record()
+    assert rec.startswith("last 1 trades: 0 won, 1 lost") and "bought under 60c" in rec
 
 
-def test_take_profit_and_settle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_automatic_take_profit_claude_decides(tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
     eng = _setup(tmp_path, monkeypatch)
-    http = ChartHttp([("BUY_UP", 72)])
+    http = ChartHttp([("BUY_UP", 72), ("HOLD", 90), ("SELL", 95)])
     _run(eng, http)
     eng.book = {"yes": [[96, 100]], "no": [[3, 100]]}
     _run(eng, http, timedelta(seconds=15))
+    assert not [r for r in eng.datalog.rows("chart_trade") if r["kind"] == "sell"]  # no rule
+    _run(eng, http, timedelta(seconds=61))
+    facts = http.bodies[1]["messages"][0]["content"][1]["text"]
+    assert "Selling now gets about" in facts and "HOLD or SELL" in facts
+    _run(eng, http, timedelta(seconds=122))
     sell = [r for r in eng.datalog.rows("chart_trade") if r["kind"] == "sell"][0]
-    assert sell["price"] == 96 and "take profit" in sell["why"]
-    assert len(http.bodies) == 1  # no Claude call needed
+    assert sell["price"] == 96 and sell["why"] == "Claude said sell"
 
 
 def test_holds_to_the_end_and_settles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,23 +135,33 @@ def test_wait_then_restart_keeps_open_position(tmp_path: Path,
     eng = _setup(tmp_path, monkeypatch)
     _run(eng, ChartHttp([("WAIT", 50)]))
     assert list(eng.datalog.rows("chart"))[0]["did"] == "waited"
-    eng.client.m15 = _market(mins_left=4.5)
-    _run(eng, ChartHttp([("BUY_UP", 70)]), timedelta(minutes=3, seconds=5))
+    _run(eng, ChartHttp([("BUY_UP", 70)]), timedelta(seconds=61))
     eng2 = _setup(tmp_path, monkeypatch)
     _run(eng2, ChartHttp([("HOLD", 70)]), timedelta(minutes=4, seconds=10))
     assert "KXBTC15M-26DEC201345-45" in eng2.chart.hold
 
 
-def test_over_90c_and_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_it_may_buy_expensive_if_it_chooses_and_budget_caps_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     eng = _setup(tmp_path, monkeypatch)
     eng.book = {"yes": [[93, 100]], "no": [[5, 100]]}
-    _run(eng, ChartHttp([("BUY_UP", 95)]))
-    assert list(eng.datalog.rows("chart"))[0]["did"] == "wanted to buy, but 95c is over 90c"
+    _run(eng, ChartHttp([("BUY_UP", 97)]))
+    assert list(eng.datalog.rows("chart"))[0]["did"] == "bought Up @95c (paper)"
     eng.chart.spent_today = lambda now: 10_000  # type: ignore[method-assign]
-    http = ChartHttp([("BUY_UP", 95)])
-    eng.client.m15 = _market(mins_left=4.5)
-    _run(eng, http, timedelta(minutes=3, seconds=5))
+    http = ChartHttp([("SELL", 95)])
+    _run(eng, http, timedelta(seconds=61))
     assert http.bodies == [] and "budget" in eng.chart.status["error"]
+
+
+def test_looks_every_minute_all_market_long(tmp_path: Path,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch)
+    eng.client.m15 = _market(mins_left=14)  # first minute of the market
+    http = ChartHttp([("WAIT", 50)])
+    for k in range(5):  # every 15 s for 75 s
+        _run(eng, http, timedelta(seconds=15 * k))
+    assert len(http.bodies) == 2  # at 0 s and 60 s
 
 
 def test_parse_reply() -> None:

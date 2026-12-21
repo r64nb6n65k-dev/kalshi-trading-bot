@@ -89,8 +89,8 @@ a{color:var(--link)}.empty{color:var(--dim)}
 <div class=top><h1>🎯 AI chart analyst</h1><span id=mode class=badge>…</span></div>
 <div class=sub id=status>Loading…</div><div id=warn></div>
 <h2>Results</h2><div class=g id=tiles></div>
-<h2>📊 Chart-reading Claude (paper test)</h2><div class=sub>Claude looks at a picture of
-the chart and decides buy / wait / hold / sell itself. Paper only, same markets as the live bot.
+<h2>🧠 Claude in charge (paper)</h2><div class=sub>Claude looks at the chart every minute and
+makes every decision itself: whether to trade, which side, when to take profit or cut. Paper only.
 <a href="/chart.png" target=_blank>See the last chart it looked at</a></div>
 <div class=g id=ctiles></div><div id=clist></div>
 <h2>Markets</h2><div class=sub>Newest first. Each market shows every time Claude studied the
