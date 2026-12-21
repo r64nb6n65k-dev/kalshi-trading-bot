@@ -163,6 +163,7 @@ def test_down_bet_and_daily_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     asyncio.run(eng.ai_cycle(FakeHttp(20)))  # Claude 80% Down vs Down 42c
     assert eng.ledger.signed_positions() == {"KXBTC15M-26DEC201345-45": -10}
     eng.ws = eng.ws.model_copy(update={"ai_daily_budget_cents": 1})
+    eng._ai_spent_today = lambda now: 5.0  # type: ignore[method-assign]
     eng.now_fn = lambda: NOW + timedelta(minutes=4)
     asyncio.run(eng.ai_cycle(FakeHttp(20)))
     assert "budget" in eng.ai_status["error"] and len(list(eng.datalog.rows("ai"))) == 1
@@ -376,25 +377,25 @@ def test_live_buy_reads_the_order_book_and_allows_3c_so_it_fills(
     assert call["action"].startswith("bought Down @")
 
 
-def test_take_profit_at_98(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_take_profit_at_95(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
     eng = _eng(tmp_path)
     http = FakeHttp(70)
     asyncio.run(eng.ai_cycle(http))  # bought Up @60
     assert eng.ledger.signed_positions()
-    eng.client.m15 = _market(yb=97, ya=99)
+    eng.client.m15 = _market(yb=94, ya=96)
     eng.now_fn = lambda: NOW + timedelta(seconds=15)
     asyncio.run(eng.ai_cycle(http))
-    assert eng.ledger.signed_positions()  # 97c: not yet
-    eng.client.m15 = _market(yb=98, ya=99)
+    assert eng.ledger.signed_positions()  # 94c: not yet
+    eng.client.m15 = _market(yb=95, ya=97)
     eng.now_fn = lambda: NOW + timedelta(seconds=30)
     asyncio.run(eng.ai_cycle(http))
     assert not eng.ledger.signed_positions()
     assert len(http.prompts) == 1  # no Claude call needed to take profit
     s = list(eng.datalog.rows("settle"))[0]
-    assert s["result"] == "sold" and s["pnl"] == 980 - 600 - 2
+    assert s["result"] == "sold" and s["pnl"] == 950 - 600 - 4
     acts = [r["action"] for r in eng.datalog.rows("ai")]
-    assert acts[-1] == "SOLD @98c: take profit"
+    assert acts[-1] == "SOLD @95c: take profit"
 
 
 def test_scoreboard_ignores_take_profit_price_checks() -> None:
@@ -451,3 +452,41 @@ def test_at_most_two_fresh_looks_per_market(tmp_path: Path,
         asyncio.run(eng.ai_cycle(http))
     assert len(http.prompts) == 3 and eng.ledger.signed_positions() == {}
     assert "fresh look" not in list(eng.datalog.rows("ai"))[-1]["action"]
+
+
+def test_fast_recheck_when_our_price_falls_20c(tmp_path: Path,
+                                              monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """Dec 20, 8:07-8:11 PM: Down went 95c -> 32c between 2-minute rechecks."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.client.m15 = _market(yb=30, ya=32)  # Down 70c
+    http = FlipHttp([30, 30, 80])
+    asyncio.run(eng.ai_cycle(http))  # bought Down
+    assert eng.ledger.signed_positions()
+    eng.client.m15 = _market(yb=6, ya=8)  # Down can be sold at 92c (under 95: no take profit)
+    eng.now_fn = lambda: NOW + timedelta(seconds=15)
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 1  # no reason to look yet
+    eng.client.m15 = _market(yb=67, ya=69)  # 15 s later Down sells for 31c: fell 61c
+    eng.now_fn = lambda: NOW + timedelta(seconds=30)
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 2  # rechecked at once, not after 2 minutes
+    row = list(eng.datalog.rows("ai"))[-1]
+    assert row["step"] == "fast recheck (fell 61c)"
+
+
+def test_claude_gets_the_live_price_not_a_minute_old_close(tmp_path: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+
+    class LiveHttp(FakeHttp):
+        async def get(self, url: str, params: Any = None, timeout: float = 0) -> Resp:
+            if url.endswith("/ticker"):
+                return Resp({"price": "46170.61"})
+            return await super().get(url, params, timeout)
+
+    http = LiveHttp(50)
+    asyncio.run(eng.ai_cycle(http))
+    assert "LIVE price right now: 46170.61" in http.prompts[0]
+    assert list(eng.datalog.rows("ai"))[0]["price"] == 46170.61

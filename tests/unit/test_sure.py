@@ -143,6 +143,8 @@ def test_daily_loss_limit_stops_real_money(tmp_path: Path) -> None:
     eng.datalog.write("order", mode="live", kind="sure", ticker="KXOLD-1", action="buy",
                       side="yes", filled=10, fill_price=95, reason="sure bet [Sports]: x")
     eng.datalog.write("settle", ticker="KXOLD-1", result="no", pnl=-950)
+    assert eng._sure_lost_today(datetime.now(UTC)) >= 950  # logs use the real clock
+    eng._sure_lost_today = lambda now: 955  # type: ignore[method-assign]
     asyncio.run(eng.sure_cycle())
     assert eng.client.sent == [] and "daily loss limit hit" in eng.sure_status["skipped"]
 
