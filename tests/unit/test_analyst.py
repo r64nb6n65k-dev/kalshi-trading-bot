@@ -554,3 +554,58 @@ def test_going_nowhere_alone_does_not_block(tmp_path: Path,
     assert chop_stats(flat, 100, 50)["efficiency"] < 0.1
     eng = _chop_eng(tmp_path, monkeypatch, [], price_vs_target=150)
     assert eng._ai_chop_reason("trending", {"efficiency": 0.02, "volume_x": 1.0, "gap": 150}) == ""
+
+
+def _holding_eng(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    eng = _eng(tmp_path)
+    eng.book = {"yes": [[58, 100]], "no": [[40, 100]]}
+
+    async def get_orderbook(ticker: str) -> dict[str, Any]:
+        return eng.book
+
+    eng.client.get_orderbook = get_orderbook  # type: ignore[attr-defined]
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))  # bought Up @60
+    assert eng.ledger.signed_positions()
+    return eng
+
+
+def test_watcher_takes_profit_from_the_live_book_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eng = _holding_eng(tmp_path, monkeypatch)
+    eng.book = {"yes": [[94, 100]], "no": [[4, 100]]}
+    asyncio.run(eng.ai_watch())
+    assert eng.ledger.signed_positions()  # 94c: not yet
+    eng.book = {"yes": [[95, 100]], "no": [[3, 100]]}  # market summary still says 58c
+    asyncio.run(eng.ai_watch())
+    assert not eng.ledger.signed_positions()
+    s = list(eng.datalog.rows("settle"))[0]
+    assert s["result"] == "sold" and s["pnl"] == 950 - 600 - 4
+    assert list(eng.datalog.rows("ai"))[-1]["action"] == "SOLD @95c: take profit"
+    # the main loop's own check can't sell it a second time
+    eng.client.m15 = _market(yb=96, ya=97)
+    eng.now_fn = lambda: NOW + timedelta(seconds=15)
+    asyncio.run(eng.ai_cycle(FakeHttp(70)))
+    assert len([o for o in eng.datalog.rows("order") if o.get("action") == "sell"]) == 1
+
+
+def test_watcher_spots_a_fast_drop_and_wakes_claude(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _holding_eng(tmp_path, monkeypatch)
+    eng.book = {"yes": [[85, 100]], "no": [[13, 100]]}
+    asyncio.run(eng.ai_watch())
+    eng.book = {"yes": [[60, 100]], "no": [[38, 100]]}  # fell 25c within seconds
+
+    async def go() -> None:
+        eng._ai_wake = asyncio.Event()
+        await eng.ai_watch()
+        assert eng._ai_wake.is_set()
+
+    asyncio.run(go())
+    assert "KXBTC15M-26DEC201345-45" in eng._ai_fast
+    http = FakeHttp(70)
+    eng.now_fn = lambda: NOW + timedelta(seconds=20)  # long before the 2-minute recheck
+    asyncio.run(eng.ai_cycle(http))
+    assert len(http.prompts) == 1
+    assert list(eng.datalog.rows("ai"))[-1]["step"].startswith("fast recheck (fell 2")
