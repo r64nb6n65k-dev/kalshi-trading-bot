@@ -13,13 +13,16 @@ Rule 2 - ladder pair (locked profit). In "above X" (or "below X") ladders the
   easier level must be worth at least as much as the harder one. Buy YES on the
   easier level and NO on the harder level when both cost under $1 with fees:
   one of them always wins, and between the two levels both win.
-Rule 4 - insured pair (crypto only, wins often, rare capped loss). Using the
-  live coin price and how much it has been moving, work out the fair chance of
-  each level. Buy YES "above the high level" + NO "above the low level" (wins
-  unless the price ends between the two: the "hole"), or NO on one range
-  bracket. Only when: chance of the hole <= ``hedge_max_hole``, worst loss <=
-  ``hedge_max_loss_x`` x the win, and expected profit after fees >=
-  ``hedge_min_ev_cents`` a contract.
+Rule 4 - wins most of the time, rare capped loss. The bot works out its OWN odds
+  for each market: crypto from the live coin price and recent moves; hourly
+  temperatures from the live reading (or the NWS hourly forecast further out);
+  daily highs/lows from the bot's forecast model plus readings so far. Then it
+  takes one side of a market (e.g. NO on a bracket) or a ladder pair (wins unless
+  the result ends between the two levels: the "hole"), only when: chance of losing
+  <= ``hedge_max_hole``, worst loss <= ``hedge_max_loss_x`` x the win, and
+  expected profit after fees >= ``hedge_min_ev_cents`` a contract.
+
+Only markets that close within ``hedge_max_days`` are used.
 
 Screening uses Kalshi's market summary; every trade is re-checked on the live
 order book (price AND how many contracts are actually there) before the paper
@@ -35,7 +38,7 @@ import math
 import re
 import statistics
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import combinations
 from typing import Any
 
@@ -131,7 +134,13 @@ def bundle_ideas(ev: str, cat: str, ms: list[Market], rate: float, n: int = 50) 
     return out
 
 
-NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+NUM = re.compile(r"(?<![\w.])[-\u2212]?\$?\d[\d,]*(?:\.\d+)?")
+
+
+def num_value(tok: str) -> float:
+    """'-$7.00' -> -7.0, '\u2212$2' -> -2.0, '101,000' -> 101000.0"""
+    neg = tok.startswith(("-", "\u2212"))
+    return (-1 if neg else 1) * float(tok.lstrip("-\u2212$").replace(",", ""))
 UP_WORDS = re.compile(r"\b(above|or above|or more|or higher|at least|greater|over|more than)\b|\+")
 DOWN_WORDS = re.compile(r"\b(below|or below|or less|or lower|at most|less than|under)\b")
 DATE_WORDS = re.compile(r"\b(before|after|until|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
@@ -153,7 +162,7 @@ def ladder_groups(ms: list[Market]) -> list[tuple[str, list[tuple[float, Market]
         if up == down:
             continue
         try:
-            value = float(nums[0].replace(",", ""))
+            value = num_value(nums[0])
         except ValueError:
             continue
         key = ("up" if up else "down", NUM.sub("#", label), str(m.close_time))
@@ -204,55 +213,74 @@ def p_above(price: float, level: float, sigma_min: float, minutes: float) -> flo
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
-def insured_ideas(ev: str, ms: list[Market], price: float, sigma: float, now: datetime,
-                  ws: Any) -> list[Idea]:  # fmt: skip
-    """Rule 4 candidates (before the live-book check)."""
-    out: list[Idea] = []
-    rate = ws.fee_rate
-
-    def mins(m: Market) -> float:
+def coin_probs(ms: list[Market], price: float, sigma: float, now: datetime,
+               vm: float) -> dict[str, float]:  # fmt: skip
+    """Chance each coin market finishes YES, from live price and recent moves."""
+    out: dict[str, float] = {}
+    for m in ms:
         close = parse_ts(m.close_time)
-        return (close - now).total_seconds() / 60 if close else 0.0
+        t = (close - now).total_seconds() / 60 if close else 0.0
+        if t <= 0:
+            continue
+        up = lambda x: p_above(price, float(x), sigma * vm, t)  # noqa: E731
+        if m.strike_type in ABOVE and m.floor_strike is not None:
+            out[m.ticker] = up(m.floor_strike)
+        elif m.strike_type in BELOW and m.cap_strike is not None:
+            out[m.ticker] = 1 - up(m.cap_strike)
+        elif m.strike_type == "between" and m.floor_strike is not None and m.cap_strike is not None:
+            out[m.ticker] = max(up(m.floor_strike) - up(m.cap_strike), 0.0)
+    return out
 
-    k = ws.sure_contracts
 
-    def check(idea: Idea, p_hole: float) -> None:
+def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws: Any,
+               source: str = "") -> list[Idea]:  # fmt: skip
+    """Rule 4: bets that win most of the time, from our own odds for each market.
+
+    * one side of one market (e.g. NO on a bracket: loses only if it lands inside it)
+    * ladder pair: YES on the harder level + NO on the easier level (loses only if it
+      ends between the two)
+    Kept only if: chance of losing <= hedge_max_hole, worst loss <= hedge_max_loss_x
+    x the win, and expected profit >= hedge_min_ev_cents a contract after fees."""
+    out: list[Idea] = []
+    rate, k = ws.fee_rate, ws.sure_contracts
+    tag = f" ({source})" if source else ""
+
+    def check(idea: Idea, p_lose: float) -> None:
         cost = idea.cost(k, rate) / k
         win, loss = idea.payout_min - cost, cost
-        ev_c = (1 - p_hole) * win - p_hole * loss
-        idea.p_hole = round(p_hole, 4)
-        idea.extra = {"win": win, "loss": loss, "ev": round(ev_c, 2),
+        ev_c = (1 - p_lose) * win - p_lose * loss
+        idea.p_hole = round(p_lose, 4)
+        idea.extra = {"win": round(win, 2), "loss": round(loss, 2), "ev": round(ev_c, 2),
                       "implied_hole": round(1 - sum(lg.price for lg in idea.legs) / 100, 3)}  # fmt: skip
-        if (win > 0 and p_hole <= ws.hedge_max_hole and loss <= ws.hedge_max_loss_x * win
+        if (win > 0 and p_lose <= ws.hedge_max_hole and loss <= ws.hedge_max_loss_x * win
                 and ev_c >= ws.hedge_min_ev_cents):  # fmt: skip
             out.append(idea)
 
-    vm = ws.hedge_vol_mult
-    above = [m for way, lad in ladder_groups(ms) if way == "up" for _, m in lad
-             if m.strike_type in ABOVE and m.floor_strike]  # fmt: skip
-    above.sort(key=lambda m: m.floor_strike or 0)
-    for lo, hi in combinations(above, 2):
-        if lo.close_time != hi.close_time:
-            continue  # YES above hi + NO above lo: loses only if lo < end <= hi
-        y, n = int(hi.yes_ask or 0), no_ask(lo)
-        t = mins(hi)
-        if not y or not n or t <= 0:
+    for m in ms:
+        p = probs.get(m.ticker)
+        if p is None:
             continue
-        p_hole = p_above(price, float(lo.floor_strike or 0), sigma * vm, t) - \
-            p_above(price, float(hi.floor_strike or 0), sigma * vm, t)  # fmt: skip
-        check(Idea("4", ev, "Crypto", [Leg(hi.ticker, Side.YES, y, label=f"YES {hi.yes_sub_title or ''}"),
-                                       Leg(lo.ticker, Side.NO, n, label=f"NO {lo.yes_sub_title or ''}")],
-                   100, "insured pair: loses only if it ends between the two levels"), max(p_hole, 0.0))  # fmt: skip
-    for m in ms:  # NO on one range bracket: loses only if it ends inside it
-        if m.strike_type != "between" or m.floor_strike is None or m.cap_strike is None:
-            continue
-        n, t = no_ask(m), mins(m)
-        if not n or t <= 0:
-            continue
-        p_in = p_above(price, float(m.floor_strike), sigma * vm, t) - \
-            p_above(price, float(m.cap_strike), sigma * vm, t)  # fmt: skip
-        check(Idea("4", ev, "Crypto", [Leg(m.ticker, Side.NO, n, label=f"NO {m.yes_sub_title or ''}")],
-                   100, "NO on a range: loses only if it ends inside it"), max(p_in, 0.0))  # fmt: skip
+        name = m.yes_sub_title or m.subtitle or m.ticker
+        y, n = int(m.yes_ask or 0), no_ask(m)
+        if y:
+            check(Idea("4", ev, cat, [Leg(m.ticker, Side.YES, y, label=f"YES {name}")], 100,
+                       f"YES: loses only if it does not happen{tag}"), 1 - p)  # fmt: skip
+        if n:
+            check(Idea("4", ev, cat, [Leg(m.ticker, Side.NO, n, label=f"NO {name}")], 100,
+                       f"NO: loses only if it happens{tag}"), p)  # fmt: skip
+    for way, lad in ladder_groups(ms):
+        for (_, lo), (_, hi) in combinations(lad, 2):  # lo has the lower number
+            if lo.ticker not in probs or hi.ticker not in probs:
+                continue
+            # above-ladder: YES above hi + NO above lo; below-ladder: YES below lo + NO below hi
+            yes_m, no_m = (hi, lo) if way == "up" else (lo, hi)
+            y, n = int(yes_m.yes_ask or 0), no_ask(no_m)
+            if not y or not n:
+                continue
+            p_hole = max(probs[no_m.ticker] - probs[yes_m.ticker], 0.0)
+            check(Idea("4", ev, cat, [Leg(yes_m.ticker, Side.YES, y, label=f"YES {yes_m.yes_sub_title or ''}"),
+                                      Leg(no_m.ticker, Side.NO, n, label=f"NO {no_m.yes_sub_title or ''}")],
+                       100, f"insured pair: loses only if it ends between the two levels{tag}"), p_hole)  # fmt: skip
     return out
 
 
@@ -292,7 +320,8 @@ class HedgeScanner:
         self.status["error"] = None
         ideas: list[Idea] = []
         coins: dict[str, tuple[float, float] | None] = {}
-        n_events = n_groups = 0
+        n_events = n_groups = n_odds = 0
+        horizon = now + timedelta(days=ws.hedge_max_days)
         for ev in evs:
             et = str(ev.get("event_ticker") or "")
             raw = [m for m in (ev.get("markets") or []) if isinstance(m, dict)]
@@ -302,7 +331,8 @@ class HedgeScanner:
                     m = Market.model_validate(x)
                 except Exception:  # noqa: BLE001
                     continue
-                if tradable(m, now):
+                close = parse_ts(m.close_time)
+                if tradable(m, now) and close is not None and close <= horizon:
                     ms.append(m)
             if len(ms) < 2:
                 continue
@@ -313,13 +343,27 @@ class HedgeScanner:
                 ideas += bundle_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
             ideas += ladder_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
             coin = coin_of(str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]), cat)
-            if ws.hedge_insured and coin:
+            if not ws.hedge_insured:
+                continue
+            probs: dict[str, float] = {}
+            source = ""
+            if coin:
                 if coin not in coins:
                     coins[coin] = await self._coin(http, coin, now)
                 if coins[coin]:
                     price, sigma = coins[coin]  # type: ignore[misc]
-                    ideas += insured_ideas(et, ms, price, sigma, now, ws)
-        self.status.update({"events": n_events, "bracket_events": n_groups, "ideas": len(ideas)})
+                    probs = coin_probs(ms, price, sigma, now, ws.hedge_vol_mult)
+                    source = f"{coin} ${price:,.2f}"
+            else:
+                try:
+                    probs, source = await self._weather_probs(ev, et, ms, now)
+                except Exception as exc:  # noqa: BLE001
+                    logger.info("hedge: weather odds for %s failed: %s", et, exc)
+            if probs:
+                n_odds += 1
+                ideas += odds_ideas(et, cat, ms, probs, ws, source)
+        self.status.update({"events": n_events, "bracket_events": n_groups, "odds_events": n_odds,
+                            "ideas": len(ideas)})  # fmt: skip
         # Best locked profit first; one position per event and rule.
         n0 = ws.sure_contracts
         ideas.sort(key=lambda i: -(i.extra.get("ev", 0) if i.rule == "4" else i.locked(n0, ws.fee_rate) / n0))
@@ -334,6 +378,85 @@ class HedgeScanner:
             checks += 1
             if await self._try(idea, now):
                 done.add(key)
+
+    async def _weather_probs(self, ev: dict[str, Any], et: str, ms: list[Market],
+                             now: datetime) -> tuple[dict[str, float], str]:  # fmt: skip
+        """Our own odds for weather markets ({} if we have no model for it).
+
+        Hourly temperatures: within 2 hours of the reading, the live reading (Kalshi's
+        index, else the member stations) plus the NWS forecast change to that hour;
+        further out, the NWS hourly forecast. Daily highs/lows: the bot's forecast
+        model (several forecast models + calibration + readings so far today)."""
+        from kalshi_bot.weather.brackets import parse_bracket, parse_event_date
+        from kalshi_bot.weather.markets import (HOURLY, HOURLY_STATIONS, hourly_sigma,
+                                                hourly_target, threshold_prob)  # fmt: skip
+        from kalshi_bot.weather.model import build_distribution
+        from kalshi_bot.weather.observations import summarize
+        from kalshi_bot.weather.stations import Kind, climate_day_window, climate_today
+
+        e = self.e
+        series = str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]).upper()
+        if series in HOURLY:
+            target = hourly_target(ms[0])
+            if target is None:
+                return {}, ""
+            lead_h = (target - now).total_seconds() / 3600
+            if lead_h <= 0:
+                return {}, ""
+            grid = await e.nws_grid(HOURLY[series])
+            mu = sigma = None
+            src = ""
+            if lead_h <= 2:
+                temps: list[float] = []
+                idx = await e.hourly_index(series, now)
+                if idx is not None:
+                    temps = [idx[0]]
+                else:
+                    for icao in HOURLY_STATIONS.get(series, []):
+                        rd = [r for r in await e.obs_icao(icao, now) if r.kind == "inst"
+                              and (now - r.time).total_seconds() <= 40 * 60]  # fmt: skip
+                        if rd:
+                            temps.append(max(rd, key=lambda r: r.time).mid_f)
+                if temps:
+                    change = 0.0
+                    if grid is not None:
+                        a, b = grid.temp_at(now), grid.temp_at(target)
+                        if a is not None and b is not None:
+                            change = b - a
+                    mu = sum(temps) / len(temps) + change
+                    sigma = min(hourly_sigma(lead_h), 1.0 + 1.5 * lead_h)
+                    src = f"now {sum(temps) / len(temps):.1f}F, ~{mu:.1f}F at the reading"
+            if mu is None and grid is not None:
+                mu = grid.temp_at(target)
+                sigma = hourly_sigma(lead_h)
+                src = f"NWS says {mu:.0f}F at that hour" if mu is not None else ""
+            if mu is None or sigma is None:
+                return {}, ""
+            probs = {m.ticker: p for m in ms if (p := threshold_prob(m, mu, sigma)) is not None}
+            return probs, src
+        for st in e.stations:
+            if series not in (st.high_series, st.low_series):
+                continue
+            kind = Kind.HIGH if series == st.high_series else Kind.LOW
+            day = parse_event_date(et)
+            bundle = await e.forecast(st)
+            if day is None or bundle is None:
+                return {}, ""
+            obs = None
+            if day == climate_today(st, now):
+                start, end = climate_day_window(st, day)
+                obs = summarize(await e.observations(st, now), start, end)
+            res = build_distribution(st, kind, day, now, bundle, e.calibration.get(st.code, kind),
+                                     e.ws, obs)  # fmt: skip
+            if res is None:
+                return {}, ""
+            probs = {}
+            for m in ms:
+                br, _ = parse_bracket(m)
+                if br is not None:
+                    probs[m.ticker] = res.prob(br)
+            return probs, f"forecast model ~{res.mean:.1f}F"
+        return {}, ""
 
     async def _coin(self, http: Any, coin: str, now: datetime) -> tuple[float, float] | None:
         try:

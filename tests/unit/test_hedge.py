@@ -85,15 +85,42 @@ class Ws:
     sure_contracts = 50
 
 
-def test_insured_pair_only_when_hole_small_and_loss_capped() -> None:
-    # BTC 100,000, moves ~0.1%/min, 60 min left. Hole between 99,000 and 101,000 is wide (~70%).
+def test_odds_pair_only_when_hole_small_and_loss_capped() -> None:
+    # Hole between 99,000 and 101,000 is wide (~70%): nothing.
     ms = [M(mk("LO", "greater", 99_000, None, 90, 88)), M(mk("HI", "greater", 101_000, None, 10, 8))]
-    assert hedge.insured_ideas("EV", ms, 100_000, 0.001, NOW, Ws()) == []
-    # Far levels (hole tiny) but priced so the pair costs 40c: win 60, loss 40, cheap -> taken.
+    probs = hedge.coin_probs(ms, 100_000, 0.001, NOW, 1.0)
+    assert [i for i in hedge.odds_ideas("EV", "Crypto", ms, probs, Ws()) if len(i.legs) == 2] == []
+    # Tiny hole but the pair costs 40c: win 60, loss 40 -> taken.
     ms = [M(mk("LO", "greater", 99_990, None, 90, 75)), M(mk("HI", "greater", 100_010, None, 15, 13))]
-    ideas = hedge.insured_ideas("EV", ms, 100_000, 0.0001, NOW, Ws())
-    assert ideas and ideas[0].p_hole is not None and ideas[0].p_hole <= 0.15
-    assert ideas[0].extra["loss"] <= 3 * ideas[0].extra["win"]
+    probs = hedge.coin_probs(ms, 100_000, 0.0001, NOW, 1.0)
+    pairs = [i for i in hedge.odds_ideas("EV", "Crypto", ms, probs, Ws()) if len(i.legs) == 2]
+    assert pairs and pairs[0].p_hole is not None and pairs[0].p_hole <= 0.15
+    assert pairs[0].extra["loss"] <= 3 * pairs[0].extra["win"]
+    assert [(lg.ticker, lg.side.value) for lg in pairs[0].legs] == [("HI", "yes"), ("LO", "no")]
+
+
+def test_odds_single_side() -> None:
+    # Our odds say "46 or above" is only 5% likely, but NO costs just 60c: win 40, lose 60.
+    m = M(mk("T46", "greater", 46, None, 42, 40, label="46° or above"))
+    ideas = hedge.odds_ideas("EV", "Climate and Weather", [m], {"T46": 0.05}, Ws(), "now 41F")
+    assert [(lg.side.value, lg.price) for i in ideas for lg in i.legs] == [("no", 60)]
+    assert "now 41F" in ideas[0].note
+    # Fairly priced (NO at 94c for a 5% chance): win 6, lose 94 -> loss too big, skipped.
+    m = M(mk("T46", "greater", 46, None, 7, 6, label="46° or above"))
+    assert hedge.odds_ideas("EV", "C", [m], {"T46": 0.05}, Ws()) == []
+
+
+def test_negative_numbers_read_right() -> None:
+    assert hedge.num_value("-0.5%".rstrip("%")) == -0.5
+    assert hedge.num_value("\u2212$2") == -2.0 and hedge.num_value("-$7.00") == -7.0
+    # CPI "Above -0.1%" YES 87c + "Above -0.5%" NO 3c is NOT a lock (both lose between).
+    ms = [M(mk("A", "greater", -0.1, None, 87, 85, label="Above -0.1%")),
+          M(mk("B", "greater", -0.5, None, 98, 97, label="Above -0.5%"))]  # fmt: skip
+    ideas = hedge.ladder_ideas("EV", "Economics", ms, 0.07)
+    assert all(not (lg.ticker == "A" and lg.side.value == "yes") or len(i.legs) != 2
+               or i.legs[1].ticker != "B" for i in ideas for lg in i.legs)  # fmt: skip
+    groups = hedge.ladder_groups(ms)
+    assert [m.ticker for _, m in groups[0][1]] == ["B", "A"]  # -0.5 below -0.1
 
 
 # -- the full loop, paper --------------------------------------------------------------
@@ -116,6 +143,7 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: list[dict[st
     eng.client.get_market = get_market
     eng.ws.hedge_insured = False
     eng.ws.sure_contracts = 50
+    eng.ws.hedge_max_days = 1.0
     return eng
 
 
@@ -209,3 +237,74 @@ def test_different_close_times_are_not_one_ladder() -> None:
     a, b = mk("A", "greater", 100, None, 40, 38), mk("B", "greater", 101, None, 52, 50)
     b["close_time"] = (NOW + timedelta(hours=4)).isoformat()
     assert hedge.ladder_ideas("EV", "Crypto", [M(a), M(b)], 0.07) == []
+
+
+def test_skips_markets_closing_after_one_day(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    far = [dict(x, close_time=(NOW + timedelta(days=3)).isoformat()) for x in WX]
+    events = [{"event_ticker": "E", "category": "Climate and Weather", "mutually_exclusive": True,
+               "markets": far}]  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, events, _books_from(far))
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert list(eng.datalog.rows("hedge")) == [] and eng.hedge.status["events"] == 0
+    eng.ws.hedge_max_days = 7.0
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert len(list(eng.datalog.rows("hedge"))) == 1
+
+
+def test_hourly_temp_odds_from_live_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather.markets import HOURLY
+
+    series = next(iter(HOURLY))
+    close = (NOW + timedelta(minutes=40)).replace(minute=55, second=0, microsecond=0)
+    ms = [mk(f"{series}-X-T{v}", "greater", v, None, ya, ya - 2, ev=f"{series}-X", label=f"{v}° or above")
+          for v, ya in ((70, 97), (72, 60), (74, 40))]  # fmt: skip
+    for x in ms:
+        x["close_time"] = close.isoformat()
+    events = [{"event_ticker": f"{series}-X", "series_ticker": series, "category": "Climate and Weather",
+               "markets": ms}]  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, events, _books_from(ms))
+    eng.ws.hedge_insured = True
+
+    async def hourly_index(s: str, now: Any) -> tuple[float, float]:
+        return (71.0, 3.0)
+
+    async def nws_grid(place: Any) -> None:
+        return None
+
+    eng.hourly_index = hourly_index
+    eng.nws_grid = nws_grid
+    probs, src = asyncio.run(eng.hedge._weather_probs(events[0], f"{series}-X",
+                                                      [M(x) for x in ms], NOW))  # fmt: skip
+    t = {k.rsplit("-", 1)[1]: v for k, v in probs.items()}
+    assert t["T70"] > 0.6 > t["T72"] > t["T74"] and "now 71.0F" in src
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = [r for r in eng.datalog.rows("hedge") if r["rule"] == "4"]
+    assert pos and "now 71.0F" in pos[0]["note"]  # e.g. NO on "74 or above" at 62c
+
+
+def test_daily_high_odds_use_the_forecast_model(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather import model
+
+    eng = _setup(tmp_path, monkeypatch, [], {})
+    st = eng.stations[0]
+    et = f"{st.high_series}-26DEC20"
+    ms = [M(mk(f"{et}-B44.5", "between", 44, 45, 30, 28, ev=et, label="44° to 45°")),
+          M(mk(f"{et}-B46.5", "between", 46, 47, 30, 28, ev=et, label="46° to 47°"))]  # fmt: skip
+
+    class Res:
+        mean = 44.8
+
+        def prob(self, br: Any) -> float:
+            return 0.8 if br.lo is not None and br.lo < 45 else 0.1
+
+    async def forecast(s: Any) -> object:
+        return object()
+
+    async def observations(s: Any, now: Any) -> list[Any]:
+        return []
+
+    eng.forecast = forecast
+    eng.observations = observations
+    monkeypatch.setattr(model, "build_distribution", lambda *a, **k: Res())
+    probs, src = asyncio.run(eng.hedge._weather_probs({"series_ticker": st.high_series}, et, ms, NOW))
+    assert probs == {f"{et}-B44.5": 0.8, f"{et}-B46.5": 0.1} and "44.8F" in src
