@@ -88,6 +88,12 @@ a{color:var(--link)}.empty{color:var(--dim)}
 </style></head><body>
 <div class=top><h1 id=h1>🎯 AI chart analyst</h1><span id=mode class=badge>…</span></div>
 <div class=sub id=status>Loading…</div><div id=warn></div>
+<div id=hsec><h2>🛡️ Hedge scanner (paper, no AI)</h2><div class=sub>Checks every Kalshi market
+for prices that disagree with each other. Rule 1: buy every bracket (locked profit). Rule 2: ladder
+pair, one side always wins (locked profit). Rule 4: insured crypto pair, wins unless it lands in a
+small "hole", with the loss capped. Paper only.</div>
+<div class=g id=htiles></div><div id=hwarn></div><h2>Hedge positions</h2><div id=hpos></div>
+<h2>Deals spotted today</h2><div id=htally></div><h2>Latest deals spotted</h2><div id=hseen></div></div>
 <div id=wxsec><h2>🌦️ Weather Claude (paper)</h2><div class=sub>Claude looks at every Kalshi
 weather market (highs, lows, hourly, rain, snow, all of it) with the weather service forecast,
 station readings and web search, and makes every trading decision itself. Paper only.</div>
@@ -104,7 +110,8 @@ charts and what the bot did.</div><div id=list></div></div>
 <a href="/download/settlements.csv">Settlements CSV</a> ·
 <a href="/download/ai.csv">AI calls CSV</a> ·
 <a href="/download/chart.csv">Chart test CSV</a> ·
-<a href="/download/weather_claude.csv">Weather Claude CSV</a></p>
+<a href="/download/weather_claude.csv">Weather Claude CSV</a> ·
+<a href="/download/hedge.csv">Hedge CSV</a></p>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -124,9 +131,26 @@ $('warn').innerHTML=st.error?`<div class=warn>⚠️ ${esc(st.error)}</div>`:'';
 $('tiles').innerHTML=tile('Profit after fees',s.pnl_cents==null?'-':money(s.pnl_cents),s.pnl_cents>0?'pos':s.pnl_cents<0?'neg':'')+
 tile('Won – Lost',`${s.wins||0} – ${s.losses||0}`)+tile('Win rate',s.win_pct==null?'-':s.win_pct+'%')+
 tile('Bets',s.bets||0)+tile('Open now',s.open||0)+tile('Claude calls',(d.ai_board||{}).calls||0);
+const h=d.hedge||{},hb=h.board||{},hs=h.status||{};
+$('hsec').style.display=h.on?'':'none';
+if(h.on){
+if(!(d.wx||{}).on)$('status').textContent=(hs.events!=null?`Scanning ${hs.events} events (${hs.bracket_events||0} with brackets) · ${hs.ideas||0} possible deals last sweep`:'Starting…')+(hs.checked_at?` · checked ${ct(hs.checked_at)}`:'');
+$('htiles').innerHTML=tile('Paper profit (settled)',money(hb.pnl_cents||0),hb.pnl_cents>0?'pos':hb.pnl_cents<0?'neg':'')+
+tile('Won – Lost',`${hb.wins||0} – ${(hb.settled||0)-(hb.wins||0)}`)+tile('Open',hb.open||0)+
+tile('Money in open hedges',`$${((hb.invested_open_cents||0)/100).toFixed(2)}`)+tile('Hedges taken',hb.positions||0)+
+Object.entries(hb.by_rule||{}).map(([k,v])=>tile('Rule '+k,`${v.wins}/${v.settled} · ${money(v.pnl_cents)}`)).join('');
+$('hwarn').innerHTML=hs.error?`<div class=warn>⚠️ ${esc(hs.error)}</div>`:'';
+$('hpos').innerHTML=(h.positions||[]).map(r=>{let legs=[];try{legs=JSON.parse(r.legs||'[]')}catch(e){}
+return `<div class=call>${ct(r.t)} · <b>Rule ${esc(r.rule)}</b> · ${esc(r.category)} · ${esc(r.event)} · ×${r.n} `+
+(r.kind==='settle'?`→ <b>settled</b> <span class="${r.pnl>0?'pos':'neg'}">${money(r.pnl||0)}</span>`:
+`· cost $${((r.cost_cents||0)/100).toFixed(2)} · ${esc(r.profit_note)}`+
+`<div class=why>${legs.map(l=>`${esc(l.side.toUpperCase())} ${esc(l.ticker)} @${l.price}¢`).join(' + ')}</div>`)+`</div>`}).join('')||'<div class=empty>None yet.</div>';
+$('htally').innerHTML=(h.tally||[]).map(([k,v])=>`<div class=call>${esc(k)}: <b>${v}</b></div>`).join('')||'<div class=empty>Nothing spotted yet today.</div>';
+$('hseen').innerHTML=(h.seen||[]).map(r=>`<div class=call>${ct(r.t)} · Rule ${esc(r.rule)} · ${esc(r.category)} · ${esc(r.event)}<br>`+
+`${esc(r.prices)} · edge ${r.edge_cents??'-'}¢/contract · ${r.size} available → <b>${esc(r.outcome)}</b></div>`).join('')||'<div class=empty>None yet.</div>';}
 const w=d.wx||{},wb=w.board||{},ws_=w.status||{};
-$('wxsec').style.display=w.on?'':'none';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
-if(w.on){$('h1').textContent=(d.ai_on||(d.chart||{}).on)?'🎯 AI traders':'🌦️ Weather Claude';
+$('wxsec').style.display=w.on?'':'none';if(h.on&&!w.on)$('h1').textContent='🛡️ Hedge scanner';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
+if(w.on){$('h1').textContent=(d.ai_on||(d.chart||{}).on||h.on)?'🎯 Paper tests':'🌦️ Weather Claude';
 $('status').textContent=`Weather Claude spent today $${((w.spent||0)/100).toFixed(2)} of $${((w.budget||0)/100).toFixed(2)}`+
 (ws_.events!=null?` · ${ws_.events} weather events open`:'')+(ws_.due!=null?` · ${ws_.due} waiting for a look`:'')+(ws_.checked_at?` · checked ${ct(ws_.checked_at)}`:'');
 $('wtiles').innerHTML=tile('Paper profit (after fees)',money(wb.pnl_cents||0),wb.pnl_cents>0?'pos':wb.pnl_cents<0?'neg':'')+
