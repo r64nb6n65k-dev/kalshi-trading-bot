@@ -195,6 +195,27 @@ class WeatherSettings(BaseModel):
     ai_chart_budget_cents: int = Field(
         default=2_500, ge=0, description="Claude-in-charge: most to spend on Claude per day."
     )
+    wx_ai: bool = Field(
+        default=False, description="Paper test: Claude trades every Kalshi weather market "
+        "(highs, lows, hourly, rain, snow, everything) with NWS data and web search.",
+    )
+    wx_ai_model: str = Field(default="claude-opus-5-5")
+    wx_ai_budget_cents: int = Field(
+        default=1_500, ge=0, description="Weather Claude: most to spend on Claude per day."
+    )
+    wx_ai_searches: int = Field(
+        default=3, ge=0, le=10, description="Weather Claude: most web searches per look."
+    )
+    wx_ai_per_cycle: int = Field(
+        default=3, ge=1, description="Weather Claude: most events looked at per minute."
+    )
+    wx_ai_min_recheck: float = Field(
+        default=15.0, ge=1, description="Weather Claude: soonest it may look at an event again "
+        "(minutes)."
+    )
+    wx_ai_max_recheck: float = Field(
+        default=720.0, ge=1, description="Weather Claude: latest it may wait (minutes)."
+    )
     ai_skip_claude_choppy: bool = Field(
         default=True, description="Skip when Claude labels the market choppy (as overnight "
         "Dec 20-21). Turned off on Dec 21 morning, both trades were choppy markets bought on "
