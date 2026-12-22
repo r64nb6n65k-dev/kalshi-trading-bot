@@ -195,6 +195,29 @@ class WeatherSettings(BaseModel):
     ai_chart_budget_cents: int = Field(
         default=2_500, ge=0, description="Claude-in-charge: most to spend on Claude per day."
     )
+    hedge: bool = Field(
+        default=False, description="Paper test: rule-based hedge scanner across every Kalshi "
+        "market (bracket bundles, ladder pairs, insured crypto pairs). No Claude.",
+    )
+    hedge_scan_seconds: float = Field(default=120.0, ge=20, description="Hedge: sweep this often.")
+    hedge_insured: bool = Field(
+        default=True, description="Hedge rule 4: insured crypto pairs (not guaranteed)."
+    )
+    hedge_max_hole: float = Field(
+        default=0.15, ge=0, le=1, description="Rule 4: most chance of landing in the hole."
+    )
+    hedge_max_loss_x: float = Field(
+        default=3.0, gt=0, description="Rule 4: worst loss at most this many times the win."
+    )
+    hedge_min_ev_cents: float = Field(
+        default=2.0, description="Rule 4: least expected profit a contract after fees."
+    )
+    hedge_vol_mult: float = Field(
+        default=1.2, gt=0, description="Rule 4: widen recent moves by this much (safety)."
+    )
+    hedge_max_checks: int = Field(
+        default=40, ge=1, description="Hedge: most live order-book re-checks per sweep."
+    )
     wx_ai: bool = Field(
         default=False, description="Paper test: Claude trades every Kalshi weather market "
         "(highs, lows, hourly, rain, snow, everything) with NWS data and web search.",

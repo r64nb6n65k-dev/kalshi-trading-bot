@@ -85,8 +85,23 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
           "spent": round(sum(float(r.get("cost_cents") or 0) for r in wlooks
                              if str(r.get("t", "")).startswith(day)), 1),
           "budget": engine.ws.wx_ai_budget_cents}  # fmt: skip
+    from kalshi_bot.weather.hedge import scoreboard as hedge_board
+
+    hrows = recent_rows(engine.datalog.dir, {"hedge", "hedge_seen"}, max_files=10_000)
+    hpos = [r for r in hrows if r.get("type") == "hedge"]
+    hseen = sorted((r for r in hrows if r.get("type") == "hedge_seen"),
+                   key=lambda r: str(r.get("t", "")), reverse=True)  # fmt: skip
+    seen_today = [r for r in hseen if str(r.get("t", "")).startswith(day)]
+    tally: dict[str, int] = {}
+    for r in seen_today:
+        k = f"Rule {r.get('rule')} · {r.get('category')} · {r.get('outcome')}"
+        tally[k] = tally.get(k, 0) + 1
+    hedge = {"on": engine.ws.hedge, "status": getattr(getattr(engine, "hedge", None), "status", {}),
+             "board": hedge_board(hpos),
+             "positions": sorted(hpos, key=lambda r: str(r.get("t", "")), reverse=True)[:30],
+             "seen": hseen[:25], "tally": sorted(tally.items(), key=lambda kv: -kv[1])[:15]}  # fmt: skip
     return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
-            "ai_view": view, "chart": chart, "wx": wx,
+            "ai_view": view, "chart": chart, "wx": wx, "hedge": hedge,
             "ai_board": ai_scoreboard(calls), "ai_spent_cents": round(spent, 1),
             "ai_budget_cents": engine.ws.ai_daily_budget_cents}
 
@@ -549,6 +564,12 @@ class _Handler(BaseHTTPRequestHandler):
                         "side", "n", "price", "fee", "maker", "pnl", "action", "why", "trades",
                         "did", "reasoning", "searches", "cost_cents", "next_look"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "weather_claude.csv")
+            if path == "/download/hedge.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"hedge", "hedge_seen"}, max_files=10_000)
+                cols = ["t", "type", "kind", "outcome", "rule", "category", "event", "n", "size",
+                        "prices", "edge_cents", "p_hole", "cost_cents", "payout_min", "payout",
+                        "pnl", "profit_note", "note", "legs", "id"]  # fmt: skip
+                return self._send(to_csv(rows, cols), "text/csv", "hedge.csv")
             if path == "/download/ai.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
                 cols = ["t", "ticker", "step", "mins_left", "price", "target", "p_up", "up_ask",
@@ -592,7 +613,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             if path in ("/", "/index.html"):
                 ws = self.engine.ws
-                ai_only = (ws.ai or ws.ai_chart or ws.wx_ai) and not (
+                ai_only = (ws.ai or ws.ai_chart or ws.wx_ai or ws.hedge) and not (
                     ws.weather or ws.sure or ws.fifteen or ws.prices)
                 page = AI_PAGE if ai_only else (HTML if (ws.weather or ws.sure or ws.ai) else PAGE)
                 return self._send(page.encode(), "text/html; charset=utf-8")

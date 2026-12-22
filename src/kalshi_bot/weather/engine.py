@@ -236,10 +236,12 @@ class WeatherEngine:
         self._event_bets: dict[str, int] = {}
         self.ai_status: dict[str, Any] = {}
         from kalshi_bot.weather.chartbot import ChartTrader
+        from kalshi_bot.weather.hedge import HedgeScanner
         from kalshi_bot.weather.wxbot import WeatherClaude
 
         self.chart = ChartTrader(self)
         self.wx = WeatherClaude(self)
+        self.hedge = HedgeScanner(self)
         self._ai_done: set[tuple[str, float]] = set()  # (ticker, checkpoint)
         self._ai_tickers: dict[str, str] = {}  # tickers Claude called -> asset
         self._ai_last_at: dict[str, datetime] = {}  # last study per ticker
@@ -1958,6 +1960,18 @@ class WeatherEngine:
                         logger.exception("weather claude cycle failed; continuing")
                 await asyncio.sleep(60)
 
+    async def _hedge_loop(self) -> None:
+        """Paper test: rule-based hedge scanner across every market (hedge.py)."""
+        import httpx
+
+        async with httpx.AsyncClient(follow_redirects=True) as http:
+            while self._running:
+                try:
+                    await self.hedge.cycle(http)
+                except Exception:
+                    logger.exception("hedge scanner cycle failed; continuing")
+                await asyncio.sleep(self.ws.hedge_scan_seconds)
+
     async def _ai_loop(self) -> None:
         import httpx
 
@@ -2779,6 +2793,9 @@ class WeatherEngine:
         if self.ws.ai_chart:
             chart_task = asyncio.create_task(self._chart_loop(), name="chart-test")
         wx_task: asyncio.Task[None] | None = None
+        hedge_task: asyncio.Task[None] | None = None
+        if self.ws.hedge:
+            hedge_task = asyncio.create_task(self._hedge_loop(), name="hedge")
         if self.ws.wx_ai:
             wx_task = asyncio.create_task(self._wx_loop(), name="weather-claude")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
@@ -2807,7 +2824,7 @@ class WeatherEngine:
         finally:
             self._running = False
             for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task, ai_watch_task,
-                         chart_task, wx_task):  # fmt: skip
+                         chart_task, wx_task, hedge_task):  # fmt: skip
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
