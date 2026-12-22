@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import statistics
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -130,14 +131,42 @@ def bundle_ideas(ev: str, cat: str, ms: list[Market], rate: float, n: int = 50) 
     return out
 
 
+NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+UP_WORDS = re.compile(r"\b(above|or above|or more|or higher|at least|greater|over|more than)\b|\+")
+DOWN_WORDS = re.compile(r"\b(below|or below|or less|or lower|at most|less than|under)\b")
+DATE_WORDS = re.compile(r"\b(before|after|until|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
+                        r"january|february|march|april|june|july|august|september|october|november|"
+                        r"december|20\d\d|q[1-4])\b")  # fmt: skip
+
+
+def ladder_groups(ms: list[Market]) -> list[tuple[str, list[tuple[float, Market]]]]:
+    """True ladders only: labels identical except for one number, saying above/below,
+    no dates, same closing time. ("BTC above $100,000" / "BTC above $101,000" yes;
+    two teams' spreads, two cities, two players or "before 2027"/"before 2030" no.)"""
+    groups: dict[tuple[str, str, str], list[tuple[float, Market]]] = {}
+    for m in ms:
+        label = (m.yes_sub_title or m.subtitle or "").strip().lower()
+        nums = NUM.findall(label)
+        if len(nums) != 1 or DATE_WORDS.search(label):
+            continue
+        up, down = bool(UP_WORDS.search(label)), bool(DOWN_WORDS.search(label))
+        if up == down:
+            continue
+        try:
+            value = float(nums[0].replace(",", ""))
+        except ValueError:
+            continue
+        key = ("up" if up else "down", NUM.sub("#", label), str(m.close_time))
+        groups.setdefault(key, []).append((value, m))
+    return [(k[0], sorted(v, key=lambda x: x[0])) for k, v in groups.items() if len(v) >= 2]
+
+
 def ladder_ideas(ev: str, cat: str, ms: list[Market], rate: float, n: int = 50) -> list[Idea]:
     """Rule 2: YES on the easier level + NO on the harder level for < $1."""
     out: list[Idea] = []
-    for kinds, key, easier_first in ((ABOVE, "floor_strike", True), (BELOW, "cap_strike", False)):
-        lad = sorted((m for m in ms if m.strike_type in kinds and getattr(m, key) is not None),
-                     key=lambda m: float(getattr(m, key)))  # fmt: skip
-        for a, b in combinations(lad, 2):
-            easy, hard = (a, b) if easier_first else (b, a)  # above: lower is easier
+    for way, lad in ladder_groups(ms):
+        for (_, a), (_, b) in combinations(lad, 2):  # a has the lower number
+            easy, hard = (a, b) if way == "up" else (b, a)  # above: lower is easier
             y, no = int(easy.yes_ask or 0), no_ask(hard)
             if not y or not no:
                 continue
@@ -150,14 +179,16 @@ def ladder_ideas(ev: str, cat: str, ms: list[Market], rate: float, n: int = 50) 
 
 
 # -- rule 4: crypto fair prices -------------------------------------------------------
-def coin_of(series: str) -> str | None:
-    s = series.upper()
-    if "15M" in s:
-        return None  # the 15-minute up/down markets have one level only
-    for prefix, coin in COINS.items():
-        if s.startswith(prefix):
-            return coin
-    return None
+COIN_SERIES = re.compile(r"^KX(BTC|ETH|SOL|XRP|DOGE)D?$")
+
+
+def coin_of(series: str, category: str = "Crypto") -> str | None:
+    """Only the coin PRICE-AT-CLOSE series (e.g. KXBTCD ladders, KXBTC ranges). Not the
+    15-minute up/down, not hourly highs/lows (KXSOLMAXH), not look-alikes (KXSOLAR)."""
+    if category.lower() != "crypto":
+        return None
+    m = COIN_SERIES.match(series.upper())
+    return COINS["KX" + m.group(1)] if m else None
 
 
 def vol_per_min(closes: list[float]) -> float | None:
@@ -197,8 +228,12 @@ def insured_ideas(ev: str, ms: list[Market], price: float, sigma: float, now: da
             out.append(idea)
 
     vm = ws.hedge_vol_mult
-    above = sorted((m for m in ms if m.strike_type in ABOVE and m.floor_strike), key=lambda m: m.floor_strike or 0)
-    for lo, hi in combinations(above, 2):  # YES above hi + NO above lo: loses only if lo < end <= hi
+    above = [m for way, lad in ladder_groups(ms) if way == "up" for _, m in lad
+             if m.strike_type in ABOVE and m.floor_strike]  # fmt: skip
+    above.sort(key=lambda m: m.floor_strike or 0)
+    for lo, hi in combinations(above, 2):
+        if lo.close_time != hi.close_time:
+            continue  # YES above hi + NO above lo: loses only if lo < end <= hi
         y, n = int(hi.yes_ask or 0), no_ask(lo)
         t = mins(hi)
         if not y or not n or t <= 0:
@@ -277,7 +312,7 @@ class HedgeScanner:
                 n_groups += 1
                 ideas += bundle_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
             ideas += ladder_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
-            coin = coin_of(str(ev.get("series_ticker") or ms[0].series_ticker or et))
+            coin = coin_of(str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]), cat)
             if ws.hedge_insured and coin:
                 if coin not in coins:
                     coins[coin] = await self._coin(http, coin, now)

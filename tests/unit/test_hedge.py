@@ -18,10 +18,13 @@ CLOSE = (NOW + timedelta(hours=3)).isoformat()
 
 
 def mk(t: str, st: str, lo: float | None, hi: float | None, ya: int, yb: int,
-       ev: str = "EV") -> dict[str, Any]:  # fmt: skip
+       ev: str = "EV", label: str | None = None) -> dict[str, Any]:  # fmt: skip
+    if label is None:
+        label = (f"${lo:,.0f} or above" if st == "greater" else
+                 f"${hi:,.0f} or below" if st == "less" else t)  # fmt: skip
     return {"ticker": t, "event_ticker": ev, "status": "active", "close_time": CLOSE,
             "strike_type": st, "floor_strike": lo, "cap_strike": hi, "yes_ask": ya, "yes_bid": yb,
-            "no_ask": 100 - yb if yb else None, "yes_sub_title": t}  # fmt: skip
+            "no_ask": 100 - yb if yb else None, "yes_sub_title": label}  # fmt: skip
 
 
 def M(d: dict[str, Any]) -> Market:  # noqa: N802
@@ -171,6 +174,38 @@ def test_empty_leg_means_no_trade(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "gone" in list(eng.datalog.rows("hedge_seen"))[0]["outcome"]
 
 
-def test_coin_of_skips_15_minute() -> None:
+def test_coin_of_only_price_series() -> None:
     assert hedge.coin_of("KXBTCD") == "BTC" and hedge.coin_of("KXETH") == "ETH"
     assert hedge.coin_of("KXBTC15M") is None and hedge.coin_of("KXHIGHNY") is None
+    assert hedge.coin_of("KXSOLAR") is None  # solar power, not Solana
+    assert hedge.coin_of("KXSOLMAXH") is None  # hourly high, not the closing price
+    assert hedge.coin_of("KXBTCD", "Financials") is None
+
+
+def _pair(a: str, b: str, ya: int = 40, yb_hard: int = 50) -> list[Market]:
+    return [M(mk("A", "greater", 1, None, ya, ya - 2, label=a)),
+            M(mk("B", "greater", 2, None, yb_hard + 2, yb_hard, label=b))]  # fmt: skip
+
+
+@pytest.mark.parametrize("a,b", [
+    ("BC Samara wins by over 6.5 points", "CSKA Moscow wins by over 10.5 points"),  # two teams
+    ("Los Angeles", "New Orleans"),  # two cities
+    ("De'Von Achane: 293+ total points", "Jaxon Smith-Njigba: 326+ total points"),  # two players
+    ("Before Dec 31, 2026", "Before Dec 31, 2029"),  # dates
+    ("Before 2027", "Before 2030"),
+    ("6", "5"),  # bare numbers: no direction
+])
+def test_not_a_ladder(a: str, b: str) -> None:
+    assert hedge.ladder_ideas("EV", "Sports", _pair(a, b), 0.07) == []
+
+
+def test_same_team_spread_is_a_ladder() -> None:
+    ms = _pair("CSKA Moscow wins by over 6.5 points", "CSKA Moscow wins by over 10.5 points")
+    ideas = hedge.ladder_ideas("EV", "Sports", ms, 0.07)
+    assert [(lg.ticker, lg.side.value) for lg in ideas[0].legs] == [("A", "yes"), ("B", "no")]
+
+
+def test_different_close_times_are_not_one_ladder() -> None:
+    a, b = mk("A", "greater", 100, None, 40, 38), mk("B", "greater", 101, None, 52, 50)
+    b["close_time"] = (NOW + timedelta(hours=4)).isoformat()
+    assert hedge.ladder_ideas("EV", "Crypto", [M(a), M(b)], 0.07) == []
