@@ -217,7 +217,7 @@ class WeatherSettings(BaseModel):
         default=2.0, description="Rule 4: least expected profit a contract after fees."
     )
     hedge_vol_mult: float = Field(
-        default=1.2, gt=0, description="Rule 4: widen recent moves by this much (safety)."
+        default=1.05, gt=0, description="Rule 4: widen recent moves by this much (safety)."
     )
     hedge_max_checks: int = Field(
         default=40, ge=1, description="Hedge: most live order-book re-checks per sweep."

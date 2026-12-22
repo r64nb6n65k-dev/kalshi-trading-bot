@@ -308,3 +308,37 @@ def test_daily_high_odds_use_the_forecast_model(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr(model, "build_distribution", lambda *a, **k: Res())
     probs, src = asyncio.run(eng.hedge._weather_probs({"series_ticker": st.high_series}, et, ms, NOW))
     assert probs == {f"{et}-B44.5": 0.8, f"{et}-B46.5": 0.1} and "44.8F" in src
+
+
+def test_coin_trade_logs_its_math(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather import analyst
+    from kalshi_bot.weather.analyst import Candle
+
+    lo = mk("KXBTCD-X-T99990", "greater", 99_990, None, 90, 75, ev="KXBTCD-X")
+    hi = mk("KXBTCD-X-T100010", "greater", 100_010, None, 15, 13, ev="KXBTCD-X")
+    events = [{"event_ticker": "KXBTCD-X", "series_ticker": "KXBTCD", "category": "Crypto",
+               "markets": [lo, hi]}]  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, events, _books_from([lo, hi], size=50))
+    eng.ws.hedge_insured = True
+    calls: list[int] = []
+
+    async def candles(http: Any, coin: str, gran: int, count: int, now: Any) -> list[Candle]:
+        calls.append(gran)
+        step = 0.0001 if gran == 60 else 0.0001 * 5 ** 0.5  # same speed a minute both ways
+        return [Candle(i, 0, 0, 0, 100_000 * (1 + step * (1 if i % 2 else -1)), 1) for i in range(count)]
+
+    async def live(http: Any, coin: str) -> float:
+        return 100_000.0
+
+    monkeypatch.setattr(analyst, "fetch_candles", candles)
+    monkeypatch.setattr(analyst, "fetch_live", live)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert sorted(set(calls)) == [60, 300]  # last 2 hours and last 24 hours
+    pos = [r for r in eng.datalog.rows("hedge") if r["rule"] == "4"]
+    assert pos, "expected a crypto bet"
+    r = pos[0]
+    assert r["coin_price"] == 100_000.0 and r["minutes_left"] > 0
+    assert r["sigma_2h"] == pytest.approx(r["sigma_24h"], rel=0.05)
+    assert r["move_expected_pct"] > 0 and "implied_hole" in r
+    seen = [x for x in eng.datalog.rows("hedge_seen") if x["rule"] == "4"]
+    assert seen[0]["sigma_min"] == r["sigma_min"]

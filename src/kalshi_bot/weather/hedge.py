@@ -319,7 +319,7 @@ class HedgeScanner:
             return
         self.status["error"] = None
         ideas: list[Idea] = []
-        coins: dict[str, tuple[float, float] | None] = {}
+        coins: dict[str, tuple[float, float, dict[str, Any]] | None] = {}
         n_events = n_groups = n_odds = 0
         horizon = now + timedelta(days=ws.hedge_max_days)
         for ev in evs:
@@ -347,11 +347,12 @@ class HedgeScanner:
                 continue
             probs: dict[str, float] = {}
             source = ""
+            info: dict[str, Any] = {}
             if coin:
                 if coin not in coins:
                     coins[coin] = await self._coin(http, coin, now)
                 if coins[coin]:
-                    price, sigma = coins[coin]  # type: ignore[misc]
+                    price, sigma, info = coins[coin]  # type: ignore[misc]
                     probs = coin_probs(ms, price, sigma, now, ws.hedge_vol_mult)
                     source = f"{coin} ${price:,.2f}"
             else:
@@ -361,7 +362,18 @@ class HedgeScanner:
                     logger.info("hedge: weather odds for %s failed: %s", et, exc)
             if probs:
                 n_odds += 1
-                ideas += odds_ideas(et, cat, ms, probs, ws, source)
+                found = odds_ideas(et, cat, ms, probs, ws, source)
+                if info:  # log the coin math on every crypto bet so it can be checked later
+                    closes = {m.ticker: parse_ts(m.close_time) for m in ms}
+                    for idea in found:
+                        close = closes.get(idea.legs[0].ticker)
+                        mins = (close - now).total_seconds() / 60 if close else None
+                        idea.extra.update(info)
+                        idea.extra["minutes_left"] = round(mins, 1) if mins is not None else None
+                        idea.extra["move_expected_pct"] = (
+                            round(100 * info["sigma_min"] * ws.hedge_vol_mult * math.sqrt(mins), 3)
+                            if mins else None)  # fmt: skip
+                ideas += found
         self.status.update({"events": n_events, "bracket_events": n_groups, "odds_events": n_odds,
                             "ideas": len(ideas)})  # fmt: skip
         # Best locked profit first; one position per event and rule.
@@ -458,16 +470,29 @@ class HedgeScanner:
             return probs, f"forecast model ~{res.mean:.1f}F"
         return {}, ""
 
-    async def _coin(self, http: Any, coin: str, now: datetime) -> tuple[float, float] | None:
+    async def _coin(self, http: Any, coin: str, now: datetime) -> tuple[float, float, dict[str, Any]] | None:
+        """(live price, movement a minute, details). Movement blends the last 2 hours
+        (1-minute prices) with the last 24 hours (5-minute prices), so one jumpy
+        stretch doesn't make every level look reachable."""
         try:
             m1 = await analyst.fetch_candles(http, coin, 60, 120, now)
+            m5 = await analyst.fetch_candles(http, coin, 300, 288, now)
             live = await analyst.fetch_live(http, coin)
         except Exception as exc:  # noqa: BLE001
             logger.info("hedge: %s prices failed: %s", coin, exc)
             return None
-        sig = vol_per_min([c.c for c in m1])
+        short = vol_per_min([c.c for c in m1])
+        five = vol_per_min([c.c for c in m5])
+        long_ = five / math.sqrt(5) if five else None
+        parts = [x for x in (short, long_) if x]
+        if not parts:
+            return None
+        sig = math.sqrt(sum(x * x for x in parts) / len(parts))
         price = live or (m1[-1].c if m1 else None)
-        return (price, sig) if price and sig else None
+        info = {"coin_price": price, "sigma_min": round(sig, 7),
+                "sigma_2h": round(short, 7) if short else None,
+                "sigma_24h": round(long_, 7) if long_ else None}  # fmt: skip
+        return (price, sig, info) if price else None
 
     async def _try(self, idea: Idea, now: datetime) -> bool:
         """Re-check every leg on the live book, size it, paper-buy it, log it."""
@@ -504,7 +529,7 @@ class HedgeScanner:
         row = {"id": pid, "kind": "open", "rule": idea.rule, "event": idea.event,
                "category": idea.category, "n": n, "note": idea.note, "profit_note": profit_note,
                "cost_cents": idea.cost(n, ws.fee_rate), "payout_min": idea.payout_min * n,
-               "p_hole": idea.p_hole, "legs": json.dumps([{"ticker": lg.ticker, "side": lg.side.value,
+               "p_hole": idea.p_hole, **self._math(idea), "legs": json.dumps([{"ticker": lg.ticker, "side": lg.side.value,
                                                             "price": lg.price, "label": lg.label}
                                                            for lg in idea.legs])}  # fmt: skip
         self.e.datalog.write("hedge", **row)
@@ -521,9 +546,15 @@ class HedgeScanner:
                 "hedge_seen", rule=idea.rule, event=idea.event, category=idea.category,
                 legs=len(idea.legs), prices=" + ".join(f"{lg.side.value.upper()} {lg.price}c" for lg in idea.legs),
                 size=n, edge_cents=self._edge(idea, n),
-                p_hole=idea.p_hole, outcome=outcome,
+                p_hole=idea.p_hole, outcome=outcome, **self._math(idea),
             )  # fmt: skip
         return outcome == "taken"
+
+    @staticmethod
+    def _math(idea: Idea) -> dict[str, Any]:
+        keys = ("coin_price", "sigma_min", "sigma_2h", "sigma_24h", "minutes_left",
+                "move_expected_pct", "implied_hole")  # fmt: skip
+        return {k: idea.extra[k] for k in keys if idea.extra.get(k) is not None}
 
     def _edge(self, idea: Idea, n: int) -> float | None:
         """Profit a contract after fees (locked for rules 1-2, expected for rule 4)."""
