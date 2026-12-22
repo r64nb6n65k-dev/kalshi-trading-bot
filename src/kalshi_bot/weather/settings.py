@@ -201,7 +201,11 @@ class WeatherSettings(BaseModel):
     )
     hedge_scan_seconds: float = Field(default=120.0, ge=20, description="Hedge: sweep this often.")
     hedge_insured: bool = Field(
-        default=True, description="Hedge rule 4: insured crypto pairs (not guaranteed)."
+        default=True, description="Hedge rule 4: bets that win most of the time, from our own "
+        "odds (crypto prices, hourly temps, daily highs/lows). Not guaranteed.",
+    )
+    hedge_max_days: float = Field(
+        default=1.0, gt=0, description="Hedge: only markets that close within this many days."
     )
     hedge_max_hole: float = Field(
         default=0.15, ge=0, le=1, description="Rule 4: most chance of landing in the hole."
@@ -213,7 +217,7 @@ class WeatherSettings(BaseModel):
         default=2.0, description="Rule 4: least expected profit a contract after fees."
     )
     hedge_vol_mult: float = Field(
-        default=1.2, gt=0, description="Rule 4: widen recent moves by this much (safety)."
+        default=1.05, gt=0, description="Rule 4: widen recent moves by this much (safety)."
     )
     hedge_max_checks: int = Field(
         default=40, ge=1, description="Hedge: most live order-book re-checks per sweep."

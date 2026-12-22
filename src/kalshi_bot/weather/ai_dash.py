@@ -90,8 +90,9 @@ a{color:var(--link)}.empty{color:var(--dim)}
 <div class=sub id=status>Loading…</div><div id=warn></div>
 <div id=hsec><h2>🛡️ Hedge scanner (paper, no AI)</h2><div class=sub>Checks every Kalshi market
 for prices that disagree with each other. Rule 1: buy every bracket (locked profit). Rule 2: ladder
-pair, one side always wins (locked profit). Rule 4: insured crypto pair, wins unless it lands in a
-small "hole", with the loss capped. Paper only.</div>
+pair, one side always wins (locked profit). Rule 4: bets that win most of the time, using the bot's
+own odds (crypto prices, live temperature readings, the forecast model), with the loss capped.
+Only markets that finish within a day. Paper only.</div>
 <div class=g id=htiles></div><div id=hwarn></div><h2>Hedge positions</h2><div id=hpos></div>
 <h2>Deals spotted today</h2><div id=htally></div><h2>Latest deals spotted</h2><div id=hseen></div></div>
 <div id=wxsec><h2>🌦️ Weather Claude (paper)</h2><div class=sub>Claude looks at every Kalshi
@@ -134,7 +135,7 @@ tile('Bets',s.bets||0)+tile('Open now',s.open||0)+tile('Claude calls',(d.ai_boar
 const h=d.hedge||{},hb=h.board||{},hs=h.status||{};
 $('hsec').style.display=h.on?'':'none';
 if(h.on){
-if(!(d.wx||{}).on)$('status').textContent=(hs.events!=null?`Scanning ${hs.events} events (${hs.bracket_events||0} with brackets) · ${hs.ideas||0} possible deals last sweep`:'Starting…')+(hs.checked_at?` · checked ${ct(hs.checked_at)}`:'');
+if(!(d.wx||{}).on)$('status').textContent=(hs.events!=null?`Scanning ${hs.events} events (${hs.bracket_events||0} with brackets) · ${hs.odds_events||0} with our own odds · ${hs.ideas||0} possible deals last sweep`:'Starting…')+(hs.checked_at?` · checked ${ct(hs.checked_at)}`:'');
 $('htiles').innerHTML=tile('Paper profit (settled)',money(hb.pnl_cents||0),hb.pnl_cents>0?'pos':hb.pnl_cents<0?'neg':'')+
 tile('Won – Lost',`${hb.wins||0} – ${(hb.settled||0)-(hb.wins||0)}`)+tile('Open',hb.open||0)+
 tile('Money in open hedges',`$${((hb.invested_open_cents||0)/100).toFixed(2)}`)+tile('Hedges taken',hb.positions||0)+

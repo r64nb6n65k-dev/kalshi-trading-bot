@@ -568,7 +568,9 @@ class _Handler(BaseHTTPRequestHandler):
                 rows = recent_rows(self.engine.datalog.dir, {"hedge", "hedge_seen"}, max_files=10_000)
                 cols = ["t", "type", "kind", "outcome", "rule", "category", "event", "n", "size",
                         "prices", "edge_cents", "p_hole", "cost_cents", "payout_min", "payout",
-                        "pnl", "profit_note", "note", "legs", "id"]  # fmt: skip
+                        "pnl", "profit_note", "note", "implied_hole", "coin_price", "sigma_min",
+                        "sigma_2h", "sigma_24h", "minutes_left", "move_expected_pct", "legs",
+                        "id"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "hedge.csv")
             if path == "/download/ai.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
