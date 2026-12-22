@@ -70,8 +70,23 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
              "spent": round(sum(float(r.get("cost_cents") or 0) for r in looks
                                 if str(r.get("t", "")).startswith(day)), 1),
              "budget": engine.ws.ai_chart_budget_cents}  # fmt: skip
+    from kalshi_bot.weather.wxbot import scoreboard as wx_board
+
+    wrows = recent_rows(engine.datalog.dir, {"wx", "wx_trade"}, max_files=10_000)
+    wlooks = sorted((r for r in wrows if r.get("type") == "wx"),
+                    key=lambda r: str(r.get("t", "")), reverse=True)  # fmt: skip
+    wtrades = [r for r in wrows if r.get("type") == "wx_trade"]
+    wb = getattr(engine, "wx", None)
+    wx = {"on": engine.ws.wx_ai, "status": getattr(wb, "status", {}), "board": wx_board(wtrades),
+          "looks": wlooks[:20],
+          "trades": sorted(wtrades, key=lambda r: str(r.get("t", "")), reverse=True)[:30],
+          "holding": [{"ticker": h.ticker, "side": h.side.value, "n": h.n, "price": h.price}
+                      for h in (getattr(wb, "hold", {}) or {}).values()],
+          "spent": round(sum(float(r.get("cost_cents") or 0) for r in wlooks
+                             if str(r.get("t", "")).startswith(day)), 1),
+          "budget": engine.ws.wx_ai_budget_cents}  # fmt: skip
     return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
-            "ai_view": view, "chart": chart,
+            "ai_view": view, "chart": chart, "wx": wx,
             "ai_board": ai_scoreboard(calls), "ai_spent_cents": round(spent, 1),
             "ai_budget_cents": engine.ws.ai_daily_budget_cents}
 
@@ -528,6 +543,12 @@ class _Handler(BaseHTTPRequestHandler):
                         "down_ask", "action", "p_up", "did", "kind", "side", "n", "pnl", "why",
                         "reasoning", "cost_cents"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "chart_test.csv")
+            if path == "/download/weather_claude.csv":
+                rows = recent_rows(self.engine.datalog.dir, {"wx", "wx_trade"}, max_files=10_000)
+                cols = ["t", "type", "event", "title", "hours_left", "markets", "kind", "ticker",
+                        "side", "n", "price", "fee", "maker", "pnl", "action", "why", "trades",
+                        "did", "reasoning", "searches", "cost_cents", "next_look"]  # fmt: skip
+                return self._send(to_csv(rows, cols), "text/csv", "weather_claude.csv")
             if path == "/download/ai.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
                 cols = ["t", "ticker", "step", "mins_left", "price", "target", "p_up", "up_ask",
@@ -571,7 +592,7 @@ class _Handler(BaseHTTPRequestHandler):
                 )
             if path in ("/", "/index.html"):
                 ws = self.engine.ws
-                ai_only = (ws.ai or ws.ai_chart) and not (
+                ai_only = (ws.ai or ws.ai_chart or ws.wx_ai) and not (
                     ws.weather or ws.sure or ws.fifteen or ws.prices)
                 page = AI_PAGE if ai_only else (HTML if (ws.weather or ws.sure or ws.ai) else PAGE)
                 return self._send(page.encode(), "text/html; charset=utf-8")

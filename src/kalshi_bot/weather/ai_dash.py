@@ -86,19 +86,25 @@ details summary{cursor:pointer;color:var(--dim);font-size:13px;margin-top:3px}
 .why{font-size:13px;color:#c9d1d9;margin:6px 0 2px;line-height:1.4}
 a{color:var(--link)}.empty{color:var(--dim)}
 </style></head><body>
-<div class=top><h1>🎯 AI chart analyst</h1><span id=mode class=badge>…</span></div>
+<div class=top><h1 id=h1>🎯 AI chart analyst</h1><span id=mode class=badge>…</span></div>
 <div class=sub id=status>Loading…</div><div id=warn></div>
-<h2>Results</h2><div class=g id=tiles></div>
+<div id=wxsec><h2>🌦️ Weather Claude (paper)</h2><div class=sub>Claude looks at every Kalshi
+weather market (highs, lows, hourly, rain, snow, all of it) with the weather service forecast,
+station readings and web search, and makes every trading decision itself. Paper only.</div>
+<div class=g id=wtiles></div><div id=whold></div><h2>Weather trades</h2><div id=wtrades></div>
+<h2>Weather looks</h2><div id=wlist></div></div>
+<div id=btcsec><h2>Results</h2><div class=g id=tiles></div>
 <h2>🧠 Claude in charge (paper)</h2><div class=sub>Claude looks at the chart every minute and
 makes every decision itself: whether to trade, which side, when to take profit or cut. Paper only.
 <a href="/chart.png" target=_blank>See the last chart it looked at</a></div>
 <div class=g id=ctiles></div><div id=clist></div>
 <h2>Markets</h2><div class=sub>Newest first. Each market shows every time Claude studied the
-charts and what the bot did.</div><div id=list></div>
+charts and what the bot did.</div><div id=list></div></div>
 <p class=sub><a href="/download/trades.csv">Trades CSV</a> ·
 <a href="/download/settlements.csv">Settlements CSV</a> ·
 <a href="/download/ai.csv">AI calls CSV</a> ·
-<a href="/download/chart.csv">Chart test CSV</a></p>
+<a href="/download/chart.csv">Chart test CSV</a> ·
+<a href="/download/weather_claude.csv">Weather Claude CSV</a></p>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -118,6 +124,23 @@ $('warn').innerHTML=st.error?`<div class=warn>⚠️ ${esc(st.error)}</div>`:'';
 $('tiles').innerHTML=tile('Profit after fees',s.pnl_cents==null?'-':money(s.pnl_cents),s.pnl_cents>0?'pos':s.pnl_cents<0?'neg':'')+
 tile('Won – Lost',`${s.wins||0} – ${s.losses||0}`)+tile('Win rate',s.win_pct==null?'-':s.win_pct+'%')+
 tile('Bets',s.bets||0)+tile('Open now',s.open||0)+tile('Claude calls',(d.ai_board||{}).calls||0);
+const w=d.wx||{},wb=w.board||{},ws_=w.status||{};
+$('wxsec').style.display=w.on?'':'none';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
+if(w.on){$('h1').textContent=(d.ai_on||(d.chart||{}).on)?'🎯 AI traders':'🌦️ Weather Claude';
+$('status').textContent=`Weather Claude spent today $${((w.spent||0)/100).toFixed(2)} of $${((w.budget||0)/100).toFixed(2)}`+
+(ws_.events!=null?` · ${ws_.events} weather events open`:'')+(ws_.due!=null?` · ${ws_.due} waiting for a look`:'')+(ws_.checked_at?` · checked ${ct(ws_.checked_at)}`:'');
+$('wtiles').innerHTML=tile('Paper profit (after fees)',money(wb.pnl_cents||0),wb.pnl_cents>0?'pos':wb.pnl_cents<0?'neg':'')+
+tile('Won – Lost',`${wb.wins||0} – ${wb.losses||0}`)+tile('Win rate',wb.closed?Math.round(100*wb.wins/wb.closed)+'%':'-')+
+tile('Open now',wb.open||0)+tile('Trades',wb.trades||0)+tile('Fees paid',`$${((wb.fees_cents||0)/100).toFixed(2)}`);
+$('whold').innerHTML=(ws_.error?`<div class=warn>⚠️ ${esc(ws_.error)}</div>`:'')+((w.holding||[]).length?
+'<div class=sub>Holding: '+w.holding.map(h=>`${esc(h.ticker)} ${h.side.toUpperCase()} ×${h.n} @${h.price}¢`).join(' · ')+'</div>':'');
+const kn={buy:'Bought',sell:'Sold',settle:'Settled',rest:'Limit order',cancel:'Cancelled'};
+$('wtrades').innerHTML=(w.trades||[]).map(r=>`<div class=call>${ct(r.t)} · <b>${kn[r.kind]||r.kind}</b> ${esc(r.ticker)} `+
+`${(r.side||'').toUpperCase()} ×${r.n} @${r.price}¢`+(r.kind==='sell'||r.kind==='settle'?` → <span class="${r.pnl>0?'pos':'neg'}">${money(r.pnl||0)}</span>`:'')+
+(r.maker?' <span class=tag>limit, no fee</span>':'')+`<div class=why>${esc(r.why)}</div></div>`).join('')||'<div class=empty>No trades yet.</div>';
+$('wlist').innerHTML=(w.looks||[]).map(r=>`<div class=call>${ct(r.t)} · <b>${esc(r.title)}</b> · ${r.hours_left}h left · `+
+`${r.markets} markets → ${esc(r.did)}`+(r.searches?` · ${r.searches} searches`:'')+` · next look ${ct(r.next_look)}`+
+`<details><summary>Why</summary><div class=why>${esc(r.reasoning)}</div></details></div>`).join('')||'<div class=empty>No looks yet.</div>';}
 const c=d.chart||{},cb=c.board||{};
 if(!c.on){$('ctiles').innerHTML='';$('clist').innerHTML='<div class=sub>Off.</div>';}else{
 $('ctiles').innerHTML=tile('Paper profit (after fees)',money(cb.pnl_cents||0),cb.pnl_cents>0?'pos':cb.pnl_cents<0?'neg':'')+

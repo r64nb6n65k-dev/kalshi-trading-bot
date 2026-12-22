@@ -236,8 +236,10 @@ class WeatherEngine:
         self._event_bets: dict[str, int] = {}
         self.ai_status: dict[str, Any] = {}
         from kalshi_bot.weather.chartbot import ChartTrader
+        from kalshi_bot.weather.wxbot import WeatherClaude
 
         self.chart = ChartTrader(self)
+        self.wx = WeatherClaude(self)
         self._ai_done: set[tuple[str, float]] = set()  # (ticker, checkpoint)
         self._ai_tickers: dict[str, str] = {}  # tickers Claude called -> asset
         self._ai_last_at: dict[str, datetime] = {}  # last study per ticker
@@ -1938,6 +1940,24 @@ class WeatherEngine:
                         logger.exception("chart test cycle failed; continuing")
                 await asyncio.sleep(15)
 
+    async def _wx_loop(self) -> None:
+        """Paper test: Claude trades every weather market (wxbot.py), every minute."""
+        import os
+
+        import httpx
+
+        async with httpx.AsyncClient(follow_redirects=True) as http:
+            while self._running:
+                key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+                if not key:
+                    self.wx.status["error"] = "Add ANTHROPIC_API_KEY in Railway Variables."
+                else:
+                    try:
+                        await self.wx.cycle(http, key)
+                    except Exception:
+                        logger.exception("weather claude cycle failed; continuing")
+                await asyncio.sleep(60)
+
     async def _ai_loop(self) -> None:
         import httpx
 
@@ -2758,6 +2778,9 @@ class WeatherEngine:
         chart_task: asyncio.Task[None] | None = None
         if self.ws.ai_chart:
             chart_task = asyncio.create_task(self._chart_loop(), name="chart-test")
+        wx_task: asyncio.Task[None] | None = None
+        if self.ws.wx_ai:
+            wx_task = asyncio.create_task(self._wx_loop(), name="weather-claude")
         if self.ws.strategy == "live" and (self.ws.sports or self.ws.prices or self.ws.fifteen):
             if (self.ws.prices or self.ws.fifteen) and self.price_feed is not None:
                 await self.price_feed.start()
@@ -2784,7 +2807,7 @@ class WeatherEngine:
         finally:
             self._running = False
             for task in (fast_task, fifteen_task, lag_task, sure_task, ai_task, ai_watch_task,
-                         chart_task):  # fmt: skip
+                         chart_task, wx_task):  # fmt: skip
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
