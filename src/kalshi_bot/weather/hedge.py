@@ -241,8 +241,20 @@ def coin_probs(ms: list[Market], price: float, sigma: float, now: datetime,
     return out
 
 
+def yes_now(m: Market, v: float) -> bool | None:
+    """Would this market be YES if it settled on reading ``v`` right now?"""
+    if m.strike_type in ABOVE and m.floor_strike is not None:
+        return v > float(m.floor_strike) if m.strike_type == "greater" else v >= float(m.floor_strike)
+    if m.strike_type in BELOW and m.cap_strike is not None:
+        return v < float(m.cap_strike) if m.strike_type == "less" else v <= float(m.cap_strike)
+    if m.strike_type == "between" and m.floor_strike is not None and m.cap_strike is not None:
+        return float(m.floor_strike) <= v <= float(m.cap_strike)
+    return None
+
+
 def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws: Any,
-               source: str = "") -> list[Idea]:  # fmt: skip
+               source: str = "", reading: float | None = None, pairs: bool = True,
+               on_our_side: bool = False) -> list[Idea]:  # fmt: skip
     """Rule 4: bets that win most of the time, from our own odds for each market.
 
     * one side of one market (e.g. NO on a bracket: loses only if it lands inside it)
@@ -273,13 +285,18 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
             continue
         name = m.yes_sub_title or m.subtitle or m.ticker
         y, n = int(m.yes_ask or 0), no_ask(m)
+        if on_our_side:  # singles: only when the reading right now already wins
+            now_yes = yes_now(m, reading) if reading is not None else None
+            if now_yes is None:
+                continue
+            y, n = (y, 0) if now_yes else (0, n)
         if y:
             check(Idea("4", ev, cat, [Leg(m.ticker, Side.YES, y, label=f"YES {name}")], 100,
                        f"YES: loses only if it does not happen{tag}"), 1 - p)  # fmt: skip
         if n:
             check(Idea("4", ev, cat, [Leg(m.ticker, Side.NO, n, label=f"NO {name}")], 100,
                        f"NO: loses only if it happens{tag}"), p)  # fmt: skip
-    for way, lad in ladder_groups(ms):
+    for way, lad in (ladder_groups(ms) if pairs else []):
         for (_, lo), (_, hi) in combinations(lad, 2):  # lo has the lower number
             if lo.ticker not in probs or hi.ticker not in probs:
                 continue
@@ -383,6 +400,7 @@ class HedgeScanner:
         self.seen_at: dict[str, datetime] = {}
         self.status: dict[str, Any] = {}
         self._rebuilt = False
+        self.readings: dict[str, float] = {}  # hourly event -> live reading used for its odds
 
     def _rebuild(self) -> None:
         self._rebuilt = True
@@ -437,10 +455,13 @@ class HedgeScanner:
                 continue
             n_events += 1
             cat = str(ev.get("category") or guess_category(et))
-            if ev.get("mutually_exclusive"):
-                n_groups += 1
-                ideas += bundle_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
-            ideas += ladder_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
+            if cat.lower() == "crypto" and not ws.hedge_crypto:
+                continue
+            if ws.hedge_locks:
+                if ev.get("mutually_exclusive"):
+                    n_groups += 1
+                    ideas += bundle_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
+                ideas += ladder_ideas(et, cat, ms, ws.fee_rate, ws.sure_contracts)
             coin = coin_of(str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]), cat)
             if not ws.hedge_insured:
                 continue
@@ -464,7 +485,11 @@ class HedgeScanner:
                     logger.info("hedge: weather odds for %s failed: %s", et, exc)
             if probs:
                 n_odds += 1
-                found = odds_ideas(et, cat, ms, probs, ws, source)
+                series = str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]).upper()
+                hourly = series.startswith("KXTEMP")
+                found = odds_ideas(et, cat, ms, probs, ws, source, reading=self.readings.get(et),
+                                   pairs=not hourly or self._pairs_ok(series, now),
+                                   on_our_side=hourly and ws.hedge_single_on_our_side)  # fmt: skip
                 if info:  # log the coin math on every crypto bet so it can be checked later
                     closes = {m.ticker: parse_ts(m.close_time) for m in ms}
                     for idea in found:
@@ -494,6 +519,16 @@ class HedgeScanner:
             if await self._try(idea, now):
                 done.add(key)
 
+    def _pairs_ok(self, series: str, now: datetime) -> bool:
+        """Hourly pairs: daytime only (Central time) and not in skipped cities."""
+        from zoneinfo import ZoneInfo
+
+        ws = self.e.ws
+        if series in {x.upper() for x in ws.hedge_pair_skip_series}:
+            return False
+        hour = now.astimezone(ZoneInfo("America/Chicago")).hour
+        return ws.hedge_pair_start_hour <= hour < ws.hedge_pair_end_hour
+
     async def _weather_probs(self, ev: dict[str, Any], et: str, ms: list[Market],
                              now: datetime) -> tuple[dict[str, float], str]:  # fmt: skip
         """Our own odds for weather markets ({} if we have no model for it).
@@ -511,6 +546,8 @@ class HedgeScanner:
 
         e = self.e
         series = str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]).upper()
+        if series in HOURLY and not e.ws.hedge_wx_hourly:
+            return {}, ""
         if series in HOURLY:
             target = hourly_target(ms[0])
             if target is None:
@@ -540,7 +577,10 @@ class HedgeScanner:
                             change = b - a
                     # Temperatures move little within an hour and the forecast's hour-to-hour
                     # change is often off, so trust it only partly and keep the spread tight.
-                    mu = sum(temps) / len(temps) + e.ws.hedge_wx_change_weight * change
+                    cap = e.ws.hedge_wx_max_change
+                    change = max(-cap, min(cap, e.ws.hedge_wx_change_weight * change))
+                    self.readings[et] = sum(temps) / len(temps)
+                    mu = sum(temps) / len(temps) + change
                     sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h)
                     src = f"now {sum(temps) / len(temps):.1f}F, ~{mu:.1f}F at the reading"
             if mu is None and grid is not None:
@@ -551,6 +591,8 @@ class HedgeScanner:
                 return {}, ""
             probs = {m.ticker: p for m in ms if (p := threshold_prob(m, mu, sigma)) is not None}
             return probs, src
+        if not e.ws.hedge_wx_daily:
+            return {}, ""
         for st in e.stations:
             if series not in (st.high_series, st.low_series):
                 continue
@@ -783,6 +825,31 @@ class HedgeScanner:
             logger.warning("HEDGE SETTLE %s -> %+dc", pid, pnl)
 
 
+CITY = {"KXTEMPNYCHS": "NYC", "KXTEMPCHIHS": "Chicago", "KXTEMPMIAH": "Miami",
+        "KXTEMPLAXHS": "LA"}  # fmt: skip
+
+
+def bets(rows: list[dict[str, Any]], today: str = "") -> list[dict[str, Any]]:
+    """One line per bet (open joined with how it ended), newest first, for the dashboard."""
+    ends = {str(r.get("id")): r for r in rows if r.get("kind") in ("settle", "close")}
+    out = []
+    for r in rows:
+        if r.get("kind") != "open":
+            continue
+        legs = json.loads(str(r.get("legs") or "[]"))
+        end = ends.get(str(r.get("id")))
+        series = str(r.get("event") or "").split("-")[0]
+        out.append({"t": r.get("t"), "event": r.get("event"), "city": CITY.get(series, series),
+                    "shape": "pair" if len(legs) == 2 else "single", "n": r.get("n"),
+                    "cost_cents": r.get("cost_cents"), "why": r.get("note"),
+                    "legs": [f"{lg['side'].upper()} {lg.get('label', '').split(' ', 1)[-1]} @{lg['price']}¢"
+                             for lg in legs],
+                    "pnl": end.get("pnl") if end else None,
+                    "how": (end.get("kind") if end else None), "end_t": end.get("t") if end else None,
+                    "today": str(end.get("t", "")).startswith(today) if end and today else False})  # fmt: skip
+    return sorted(out, key=lambda b: str(b["t"]), reverse=True)
+
+
 def scoreboard(rows: list[dict[str, Any]]) -> dict[str, Any]:
     opens = {str(r.get("id")): r for r in rows if r.get("kind") == "open"}
     settles = [r for r in rows if r.get("kind") in ("settle", "close")]
@@ -798,4 +865,18 @@ def scoreboard(rows: list[dict[str, Any]]) -> dict[str, Any]:
             "wins": sum(1 for r in settles if int(r.get("pnl") or 0) > 0),
             "pnl_cents": sum(int(r.get("pnl") or 0) for r in settles),
             "invested_open_cents": sum(int(r.get("cost_cents") or 0) for r in open_),
-            "by_rule": by}  # fmt: skip
+            "by_rule": by, "by_shape": _by_shape(opens, settles)}  # fmt: skip
+
+
+def _by_shape(opens: dict[str, dict[str, Any]], settles: list[dict[str, Any]]) -> dict[str, Any]:
+    out: dict[str, dict[str, Any]] = {}
+    for r in settles:
+        o = opens.get(str(r.get("id")))
+        if o is None:
+            continue
+        shape = "pair" if len(json.loads(str(o.get("legs") or "[]"))) == 2 else "single"
+        b = out.setdefault(shape, {"settled": 0, "wins": 0, "pnl_cents": 0})
+        b["settled"] += 1
+        b["wins"] += int(int(r.get("pnl") or 0) > 0)
+        b["pnl_cents"] += int(r.get("pnl") or 0)
+    return out

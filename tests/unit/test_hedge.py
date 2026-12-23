@@ -144,6 +144,7 @@ def _setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: list[dict[st
     eng.client.get_market = get_market
     eng.ws.hedge_insured = False
     eng.ws.sure_contracts = 50
+    eng.ws.hedge_locks = eng.ws.hedge_crypto = eng.ws.hedge_wx_daily = True  # off by default now
     eng.ws.hedge_max_days = 1.0
     return eng
 
@@ -396,6 +397,7 @@ def _btc_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_step: float
                "markets": lad}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from(lad, size=50))
     eng.ws.hedge_insured = True
+    eng.ws.hedge_swing = True
     eng.price = 100_000.0
 
     async def candles(http: Any, coin: str, gran: int, count: int, now: Any) -> list[Candle]:
@@ -478,3 +480,62 @@ def test_skips_bets_the_market_is_very_sure_we_lose() -> None:
             M(mk("T56", "greater", 56, None, 4, 3, label="56° or above"))]  # fmt: skip
     ideas = hedge.odds_ideas("EV", "C", pair, {"T55": 0.5, "T56": 0.4}, Ws())
     assert [i for i in ideas if len(i.legs) == 2] == []
+
+
+
+# -- hourly focus (singles on our side, pairs daytime / no LA, change cap, defaults) --------
+def test_single_only_when_reading_already_wins() -> None:
+    lad = [M(mk("T49", "greater", 49.99, None, 60, 58, label="50° or above"))]
+    # Reading 50.0 is already "50 or above": NO needs it to drop -> not allowed; YES allowed.
+    ideas = hedge.odds_ideas("E", "C", lad, {"T49": 0.97}, Ws(), reading=50.0, on_our_side=True)
+    assert all(lg.side.value == "yes" for i in ideas for lg in i.legs)
+    ideas = hedge.odds_ideas("E", "C", lad, {"T49": 0.03}, Ws(), reading=50.0, on_our_side=True)
+    assert ideas == []  # our odds like NO, but the reading says YES right now
+    ideas = hedge.odds_ideas("E", "C", lad, {"T49": 0.03}, Ws(), reading=48.6, on_our_side=True)
+    assert [lg.side.value for i in ideas for lg in i.legs] == ["no"]
+    assert hedge.odds_ideas("E", "C", lad, {"T49": 0.03}, Ws(), reading=None, on_our_side=True) == []
+
+
+def test_pairs_daytime_and_not_la(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _setup(tmp_path, monkeypatch, [], {})
+    noon_ct = NOW.replace(hour=18, minute=0)  # 12:00 Central
+    night_ct = NOW.replace(hour=8, minute=0)  # 02:00 Central
+    assert eng.hedge._pairs_ok("KXTEMPNYCHS", noon_ct)
+    assert not eng.hedge._pairs_ok("KXTEMPNYCHS", night_ct)
+    assert not eng.hedge._pairs_ok("KXTEMPLAXHS", noon_ct)
+
+
+def test_defaults_are_hourly_weather_only() -> None:
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    ws = WeatherSettings()
+    assert ws.hedge_wx_hourly and ws.hedge_single_on_our_side
+    assert not (ws.hedge_wx_daily or ws.hedge_crypto or ws.hedge_locks or ws.hedge_swing)
+    assert ws.hedge_wx_max_change == 1.0 and ws.hedge_pair_skip_series == ["KXTEMPLAXHS"]
+    assert (ws.hedge_pair_start_hour, ws.hedge_pair_end_hour) == (6, 20)
+
+
+def test_forecast_change_capped_at_one_degree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather.markets import HOURLY
+
+    series = "KXTEMPNYCHS"
+    close = (NOW + timedelta(minutes=40)).replace(minute=55, second=0, microsecond=0)
+    m = mk(f"{series}-X-T56", "greater", 55.99, None, 50, 48, ev=f"{series}-X", label="56° or above")
+    m["close_time"] = close.isoformat()
+    eng = _setup(tmp_path, monkeypatch, [], {})
+
+    async def hourly_index(s: str, now: Any) -> tuple[float, float]:
+        return (52.0, 3.0)
+
+    class Grid:
+        def temp_at(self, t: Any) -> float:
+            return 50.0 if t <= NOW else 56.0  # forecast says +6F this hour
+
+    async def nws_grid(place: Any) -> Grid:
+        return Grid()
+
+    eng.hourly_index, eng.nws_grid = hourly_index, nws_grid
+    _, src = asyncio.run(eng.hedge._weather_probs({"series_ticker": series}, f"{series}-X", [M(m)], NOW))
+    assert "~53.0F" in src  # 52 now + at most 1F, not +3 (half of 6)
+    assert eng.hedge.readings[f"{series}-X"] == 52.0
+    assert series in HOURLY

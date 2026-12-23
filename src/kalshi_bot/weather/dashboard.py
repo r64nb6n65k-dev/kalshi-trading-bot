@@ -96,8 +96,12 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
     for r in seen_today:
         k = f"Rule {r.get('rule')} · {r.get('category')} · {r.get('outcome')}"
         tally[k] = tally.get(k, 0) + 1
+    from kalshi_bot.weather.hedge import bets as hedge_bets
+
+    hb_list = hedge_bets(hpos, day)
     hedge = {"on": engine.ws.hedge, "status": getattr(getattr(engine, "hedge", None), "status", {}),
-             "board": hedge_board(hpos),
+             "board": hedge_board(hpos), "bets": hb_list[:40],
+             "today_pnl": sum(int(b["pnl"] or 0) for b in hb_list if b["today"]),
              "positions": sorted(hpos, key=lambda r: str(r.get("t", "")), reverse=True)[:30],
              "seen": hseen[:25], "tally": sorted(tally.items(), key=lambda kv: -kv[1])[:15]}  # fmt: skip
     return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
