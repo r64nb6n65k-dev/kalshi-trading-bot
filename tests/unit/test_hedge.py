@@ -539,3 +539,95 @@ def test_forecast_change_capped_at_one_degree(tmp_path: Path, monkeypatch: pytes
     assert "~53.0F" in src  # 52 now + at most 1F, not +3 (half of 6)
     assert eng.hedge.readings[f"{series}-X"] == 52.0
     assert series in HOURLY
+
+
+# -- live trading (real orders) ------------------------------------------------------------
+def _live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fills: dict[str, int] | None = None,
+          start: dict[str, int] | None = None) -> Any:  # fmt: skip
+    from kalshi_bot.exchange.models import Order, Position
+
+    events = [{"event_ticker": "E", "category": "Climate and Weather", "mutually_exclusive": True,
+               "markets": WX}]  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, events, _books_from(WX, size=30))
+    eng.mode = "live"
+    eng.ws.hedge_live, eng.ws.hedge_live_contracts = True, 5
+    eng.ws.ai_sell_check_delay = 0
+    eng.acct = dict(start or {})
+    eng.orders = []
+    script = dict(fills or {})
+
+    async def create_order(o: Any) -> Order:
+        n = min(o.count, script.get(f"{o.action.value}:{o.ticker}", o.count))
+        sign = 1 if o.side.value == "yes" else -1
+        eng.acct[o.ticker] = eng.acct.get(o.ticker, 0) + (n if o.action.value == "buy" else -n) * sign
+        eng.orders.append((o.action.value, o.ticker, o.side.value, o.count, o.yes_price or o.no_price, n))
+        return Order.model_validate({"order_id": str(len(eng.orders)), "ticker": o.ticker, "fill_count": n,
+                                     "outcome_fill_price": o.yes_price or o.no_price})
+
+    async def get_positions(**params: Any) -> list[Position]:
+        t = params.get("ticker")
+        return [Position(ticker=k, position=v) for k, v in eng.acct.items() if v and (t is None or k == t)]
+
+    eng.client.create_order = create_order
+    eng.client.get_positions = get_positions
+    return eng
+
+
+def test_paper_unless_live_flag_and_setting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _live(tmp_path, monkeypatch)
+    eng.mode = "paper"  # --live not given: hedge_live alone does nothing
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert eng.orders == [] and list(eng.datalog.rows("hedge"))[0]["mode"] == "paper"
+
+
+def test_live_buys_every_leg_at_the_checked_price(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _live(tmp_path, monkeypatch)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    buys = [o for o in eng.orders if o[0] == "buy"]
+    assert len(buys) == 4 and all(o[3] == 5 for o in buys)  # 5 contracts each, not 50
+    asks = {m["ticker"]: m["yes_ask"] for m in WX}
+    assert all(o[4] == asks[o[1]] for o in buys)  # limit at the checked ask, never higher
+    pos = [r for r in eng.datalog.rows("hedge") if r["kind"] == "open"]
+    assert len(pos) == 1 and pos[0]["mode"] == "live" and pos[0]["n"] == 5
+    assert not [o for o in eng.orders if o[0] == "sell"]
+
+
+def test_half_filled_hedge_sells_the_extra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _live(tmp_path, monkeypatch, fills={"buy:W-B43.5": 2})
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    buys = [o for o in eng.orders if o[0] == "buy"]
+    assert [o[3] for o in buys] == [5, 5, 2, 2]  # later legs only buy what can be matched
+    sells = [o for o in eng.orders if o[0] == "sell"]
+    assert [(o[1], o[5]) for o in sells] == [("W-T42", 3)]  # the 3 extra of leg 1
+    rows = list(eng.datalog.rows("hedge"))
+    main = [r for r in rows if r["kind"] == "open" and "unwind" not in r["id"]][0]
+    assert main["n"] == 2
+    unwind = [r for r in rows if "unwind" in r["id"] and r["kind"] == "close"]
+    assert unwind and unwind[0]["pnl"] < 0  # costs a little (spread + fees)
+    assert all(abs(v) == 2 for v in eng.acct.values())  # only matched sets left
+
+
+def test_first_leg_misses_nothing_else_bought(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _live(tmp_path, monkeypatch, fills={"buy:W-T42": 0})
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert [o[1] for o in eng.orders] == ["W-T42"]
+    assert [r for r in eng.datalog.rows("hedge")] == []
+    assert any("didn't fill" in r["outcome"] for r in eng.datalog.rows("hedge_seen"))
+
+
+def test_live_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _live(tmp_path, monkeypatch, start={"W-B45.5": 3})  # already holding a leg
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert eng.orders == []
+    assert "already holding" in list(eng.datalog.rows("hedge_seen"))[0]["outcome"]
+    eng = _live(tmp_path / "b", monkeypatch)
+    eng.ws.hedge_live_max_open_cents = 100  # $1 cap
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert eng.orders == [] and "too much money" in list(eng.datalog.rows("hedge_seen"))[0]["outcome"]
+    eng = _live(tmp_path / "c", monkeypatch)
+    eng.datalog.write("hedge", id="x", kind="settle", mode="live", pnl=-3000)
+    day = list(eng.datalog.rows("hedge"))[0]["t"][:10]
+    assert eng.hedge.live_lost_today(__import__("datetime").datetime.fromisoformat(day + "T12:00:00+00:00")) == 3000
+    monkeypatch.setattr(eng.hedge, "live_lost_today", lambda now: 3000)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert eng.orders == [] and "daily loss" in eng.hedge.status["error"]

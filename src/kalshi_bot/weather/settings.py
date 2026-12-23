@@ -204,6 +204,20 @@ class WeatherSettings(BaseModel):
         default=True, description="Hedge rule 4: bets that win most of the time, from our own "
         "odds (crypto prices, hourly temps, daily highs/lows). Not guaranteed.",
     )
+    hedge_live: bool = Field(
+        default=False, description="Hedge: send REAL orders. Also needs --live and "
+        "KALSHI_DRY_RUN=false. Off = paper.",
+    )
+    hedge_live_contracts: int = Field(
+        default=5, ge=1, description="Hedge live: contracts per bet (each leg)."
+    )
+    hedge_live_daily_loss_cents: int = Field(
+        default=2_500, ge=0, description="Hedge live: stop new bets after losing this much "
+        "today (cents).",
+    )
+    hedge_live_max_open_cents: int = Field(
+        default=5_000, ge=0, description="Hedge live: most money in open bets at once (cents)."
+    )
     hedge_crypto: bool = Field(default=False, description="Hedge: look at crypto markets at all.")
     hedge_locks: bool = Field(
         default=False, description="Hedge rules 1-2 (bracket bundles, ladder locks)."
