@@ -660,7 +660,8 @@ class HedgeScanner:
             lg.price, lg.size = int(q[0]), int(q[1])
             sizes.append(lg.size)
         live = self.live
-        n = min([ws.hedge_live_contracts if live else ws.sure_contracts, *sizes])
+        size = (ws.hedge_live_contracts or ws.sure_contracts) if live else ws.sure_contracts
+        n = min([size, *sizes])
         if n < 1:
             return self._seen(idea, now, 0, "too small")
         if live:
@@ -740,10 +741,12 @@ class HedgeScanner:
 
     async def _live_blocked(self, idea: Idea, n: int, now: datetime) -> str | None:
         ws = self.e.ws
-        if self.live_lost_today(now) >= ws.hedge_live_daily_loss_cents:
+        limit = ws.hedge_live_daily_loss_cents
+        if limit and self.live_lost_today(now) >= limit:
             self.status["error"] = "Live daily loss limit reached: no new bets until tomorrow."
             return "daily loss limit reached"
-        if self.live_open_cents() + idea.cost(n, ws.fee_rate) > ws.hedge_live_max_open_cents:
+        cap = ws.hedge_live_max_open_cents
+        if cap and self.live_open_cents() + idea.cost(n, ws.fee_rate) > cap:
             return "too much money already in open bets"
         for lg in idea.legs:  # never double up (e.g. after a restart)
             for side in (Side.YES, Side.NO):

@@ -209,14 +209,16 @@ class WeatherSettings(BaseModel):
         "KALSHI_DRY_RUN=false. Off = paper.",
     )
     hedge_live_contracts: int = Field(
-        default=5, ge=1, description="Hedge live: contracts per bet (each leg)."
+        default=0, ge=0, description="Hedge live: contracts per bet (each leg). 0 = same as "
+        "SURE_CONTRACTS.",
     )
     hedge_live_daily_loss_cents: int = Field(
-        default=2_500, ge=0, description="Hedge live: stop new bets after losing this much "
-        "today (cents).",
+        default=0, ge=0, description="Hedge live: stop new bets after losing this much today "
+        "(cents). 0 = no limit.",
     )
     hedge_live_max_open_cents: int = Field(
-        default=5_000, ge=0, description="Hedge live: most money in open bets at once (cents)."
+        default=0, ge=0, description="Hedge live: most money in open bets at once (cents). "
+        "0 = no limit.",
     )
     hedge_crypto: bool = Field(default=False, description="Hedge: look at crypto markets at all.")
     hedge_locks: bool = Field(

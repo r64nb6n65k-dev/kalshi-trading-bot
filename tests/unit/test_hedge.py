@@ -551,6 +551,7 @@ def _live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fills: dict[str, int]
     eng = _setup(tmp_path, monkeypatch, events, _books_from(WX, size=30))
     eng.mode = "live"
     eng.ws.hedge_live, eng.ws.hedge_live_contracts = True, 5
+    eng.ws.hedge_live_daily_loss_cents, eng.ws.hedge_live_max_open_cents = 2_500, 5_000
     eng.ws.ai_sell_check_delay = 0
     eng.acct = dict(start or {})
     eng.orders = []
@@ -631,3 +632,18 @@ def test_live_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(eng.hedge, "live_lost_today", lambda now: 3000)
     asyncio.run(eng.hedge.cycle(NoHttp()))
     assert eng.orders == [] and "daily loss" in eng.hedge.status["error"]
+
+
+
+def test_no_money_limits_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    ws = WeatherSettings()
+    assert (ws.hedge_live_contracts, ws.hedge_live_daily_loss_cents, ws.hedge_live_max_open_cents) == (0, 0, 0)
+    eng = _live(tmp_path, monkeypatch)
+    eng.ws.hedge_live_contracts = eng.ws.hedge_live_daily_loss_cents = eng.ws.hedge_live_max_open_cents = 0
+    eng.ws.sure_contracts = 20
+    monkeypatch.setattr(eng.hedge, "live_lost_today", lambda now: 999_999)  # big loss: no stop
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    buys = [o for o in eng.orders if o[0] == "buy"]
+    assert buys and all(o[3] == 20 for o in buys)  # SURE_CONTRACTS size, no cap
