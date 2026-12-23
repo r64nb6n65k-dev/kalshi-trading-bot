@@ -204,12 +204,33 @@ class WeatherSettings(BaseModel):
         default=True, description="Hedge rule 4: bets that win most of the time, from our own "
         "odds (crypto prices, hourly temps, daily highs/lows). Not guaranteed.",
     )
+    hedge_crypto: bool = Field(default=False, description="Hedge: look at crypto markets at all.")
+    hedge_locks: bool = Field(
+        default=False, description="Hedge rules 1-2 (bracket bundles, ladder locks)."
+    )
+    hedge_wx_hourly: bool = Field(default=True, description="Rule 4: hourly temperatures.")
+    hedge_wx_daily: bool = Field(default=False, description="Rule 4: daily highs and lows.")
+    hedge_single_on_our_side: bool = Field(
+        default=True, description="Hourly singles: only when the reading right now already "
+        "wins (never bet on it crossing the line).",
+    )
+    hedge_wx_max_change: float = Field(
+        default=1.0, ge=0, description="Hourly: most forecast change (F) to the reading hour "
+        "the odds may assume.",
+    )
+    hedge_pair_start_hour: int = Field(default=6, ge=0, le=24, description="Hourly pairs: from "
+                                       "this hour (Central).")  # fmt: skip
+    hedge_pair_end_hour: int = Field(default=20, ge=0, le=24, description="Hourly pairs: until "
+                                     "this hour (Central).")  # fmt: skip
+    hedge_pair_skip_series: list[str] = Field(
+        default_factory=lambda: ["KXTEMPLAXHS"], description="Hourly pairs: skip these (LA)."
+    )
     hedge_crypto_odds: bool = Field(
         default=False, description="Rule 4 on crypto (old single-formula odds). Replaced by "
         "rule 5 for the swing coins.",
     )
     hedge_swing: bool = Field(
-        default=True, description="Rule 5: Bitcoin swing pairs (real swing vs the market's)."
+        default=False, description="Rule 5: Bitcoin swing pairs (real swing vs the market's)."
     )
     hedge_swing_coins: list[str] = Field(default_factory=lambda: ["BTC"])
     hedge_swing_gap: float = Field(
