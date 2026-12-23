@@ -90,8 +90,9 @@ a{color:var(--link)}.empty{color:var(--dim)}
 <div class=sub id=status>Loading…</div><div id=warn></div>
 <div id=hsec><h2>🛡️ Hedge scanner (paper, no AI)</h2><div class=sub>Checks every Kalshi market
 for prices that disagree with each other. Rule 1: buy every bracket (locked profit). Rule 2: ladder
-pair, one side always wins (locked profit). Rule 4: bets that win most of the time, using the bot's
-own odds (crypto prices, live temperature readings, the forecast model), with the loss capped.
+pair, one side always wins (locked profit). Rule 4: weather bets that win most of the time, using
+the bot's own odds, with the loss capped. Rule 5: Bitcoin swing pairs, only when Bitcoin is really
+moving more (or less) than the market is pricing.
 Only markets that finish within a day. Paper only.</div>
 <div class=g id=htiles></div><div id=hwarn></div><h2>Hedge positions</h2><div id=hpos></div>
 <h2>Deals spotted today</h2><div id=htally></div><h2>Latest deals spotted</h2><div id=hseen></div></div>
@@ -143,12 +144,12 @@ Object.entries(hb.by_rule||{}).map(([k,v])=>tile('Rule '+k,`${v.wins}/${v.settle
 $('hwarn').innerHTML=hs.error?`<div class=warn>⚠️ ${esc(hs.error)}</div>`:'';
 $('hpos').innerHTML=(h.positions||[]).map(r=>{let legs=[];try{legs=JSON.parse(r.legs||'[]')}catch(e){}
 return `<div class=call>${ct(r.t)} · <b>Rule ${esc(r.rule)}</b> · ${esc(r.category)} · ${esc(r.event)} · ×${r.n} `+
-(r.kind==='settle'?`→ <b>settled</b> <span class="${r.pnl>0?'pos':'neg'}">${money(r.pnl||0)}</span>`:
+(r.kind==='settle'||r.kind==='close'?`→ <b>${r.kind==='close'?'sold early':'settled'}</b> <span class="${r.pnl>0?'pos':'neg'}">${money(r.pnl||0)}</span>`+(r.note&&r.kind==='close'?`<div class=why>${esc(r.note)}</div>`:''):
 `· cost $${((r.cost_cents||0)/100).toFixed(2)} · ${esc(r.profit_note)}`+
 `<div class=why>${legs.map(l=>`${esc(l.side.toUpperCase())} ${esc(l.ticker)} @${l.price}¢`).join(' + ')}</div>`)+`</div>`}).join('')||'<div class=empty>None yet.</div>';
 $('htally').innerHTML=(h.tally||[]).map(([k,v])=>`<div class=call>${esc(k)}: <b>${v}</b></div>`).join('')||'<div class=empty>Nothing spotted yet today.</div>';
 $('hseen').innerHTML=(h.seen||[]).map(r=>`<div class=call>${ct(r.t)} · Rule ${esc(r.rule)} · ${esc(r.category)} · ${esc(r.event)}<br>`+
-`${esc(r.prices)} · edge ${r.edge_cents??'-'}¢/contract · ${r.size} available → <b>${esc(r.outcome)}</b></div>`).join('')||'<div class=empty>None yet.</div>';}
+(r.rule==='5'&&!r.legs?`BTC ${r.coin_price?('$'+Math.round(r.coin_price).toLocaleString()):''} · ${r.minutes_left} min left · real swing ${r.real_pct}% vs market ${r.implied_pct??'-'}% → <b>${esc(r.outcome)}</b></div>`:`${esc(r.prices)} · edge ${r.edge_cents??'-'}¢/contract · ${r.size} available → <b>${esc(r.outcome)}</b></div>`)).join('')||'<div class=empty>None yet.</div>';}
 const w=d.wx||{},wb=w.board||{},ws_=w.status||{};
 $('wxsec').style.display=w.on?'':'none';if(h.on&&!w.on)$('h1').textContent='🛡️ Hedge scanner';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
 if(w.on){$('h1').textContent=(d.ai_on||(d.chart||{}).on||h.on)?'🎯 Paper tests':'🌦️ Weather Claude';

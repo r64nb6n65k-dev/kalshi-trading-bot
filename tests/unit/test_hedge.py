@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -82,7 +83,7 @@ def test_fair_chance_math() -> None:
 
 class Ws:
     fee_rate, hedge_max_hole, hedge_max_loss_x, hedge_min_ev_cents, hedge_vol_mult = 0.07, 0.15, 3.0, 2.0, 1.0
-    sure_contracts = 50
+    sure_contracts, hedge_max_market_against = 50, 0.75
 
 
 def test_odds_pair_only_when_hole_small_and_loss_capped() -> None:
@@ -320,6 +321,7 @@ def test_coin_trade_logs_its_math(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                "markets": [lo, hi]}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from([lo, hi], size=50))
     eng.ws.hedge_insured = True
+    eng.ws.hedge_crypto_odds, eng.ws.hedge_swing = True, False  # old rule-4 crypto path
     calls: list[int] = []
 
     async def candles(http: Any, coin: str, gran: int, count: int, now: Any) -> list[Candle]:
@@ -342,3 +344,137 @@ def test_coin_trade_logs_its_math(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert r["move_expected_pct"] > 0 and "implied_hole" in r
     seen = [x for x in eng.datalog.rows("hedge_seen") if x["rule"] == "4"]
     assert seen[0]["sigma_min"] == r["sigma_min"]
+
+
+# -- rule 5: Bitcoin swing ----------------------------------------------------------------
+def _ladder(price: float, swing: float, levels: list[float], spread: int = 1,
+            mins: float = 50) -> list[dict[str, Any]]:  # fmt: skip
+    """A fair ladder for a market that expects a ``swing`` (log) move."""
+    from statistics import NormalDist
+
+    close = (NOW + timedelta(minutes=mins)).isoformat()
+    out = []
+    for lv in levels:
+        q = NormalDist().cdf(math.log(price / lv) / swing)
+        c = max(2, min(98, round(100 * q)))
+        d = mk(f"KXBTCD-X-T{lv:.0f}", "greater", lv, None, c + spread, c - spread, ev="KXBTCD-X")
+        d["close_time"] = close
+        out.append(d)
+    return out
+
+
+LEVELS = [99_000 + 200 * i for i in range(11)]  # 99,000 .. 101,000
+
+
+class SW(Ws):
+    hedge_swing_gap, hedge_max_loss_x, hedge_min_ev_cents = 0.25, 3.0, 2.0
+
+
+def test_reads_the_markets_swing_from_the_ladder() -> None:
+    ms = [M(x) for x in _ladder(100_000, 0.004, LEVELS)]
+    assert hedge.implied_swing(ms, 100_000) == pytest.approx(0.004, rel=0.15)
+
+
+def test_outside_inside_or_nothing() -> None:
+    ms = [M(x) for x in _ladder(100_000, 0.004, LEVELS)]
+    s, ideas = hedge.swing_ideas("E", ms, 100_000, 0.012, 0.004, SW())  # moves 3x more than priced
+    assert s == "outside" and ideas
+    assert all(i.legs[0].side.value == "yes" and i.extra["structure"] == "outside" for i in ideas)
+    s, ideas = hedge.swing_ideas("E", ms, 100_000, 0.0013, 0.004, SW())  # 3x less
+    assert s == "inside" and ideas and ideas[0].extra["pay_in"] == 200
+    s, ideas = hedge.swing_ideas("E", ms, 100_000, 0.0042, 0.004, SW())  # about the same
+    assert (s, ideas) == ("no gap", [])
+
+
+def _btc_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_step: float,
+               mins: float = 50) -> Any:  # fmt: skip
+    from kalshi_bot.weather import analyst
+    from kalshi_bot.weather.analyst import Candle
+
+    lad = _ladder(100_000, 0.004, LEVELS, mins=mins)
+    events = [{"event_ticker": "KXBTCD-X", "series_ticker": "KXBTCD", "category": "Crypto",
+               "markets": lad}]  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, events, _books_from(lad, size=50))
+    eng.ws.hedge_insured = True
+    eng.price = 100_000.0
+
+    async def candles(http: Any, coin: str, gran: int, count: int, now: Any) -> list[Candle]:
+        step = real_step * (1 if gran == 60 else 5 ** 0.5)
+        return [Candle(i, 0, 0, 0, 100_000 * (1 + step * (1 if i % 2 else -1)), 1) for i in range(count)]
+
+    async def live(http: Any, coin: str) -> float:
+        return eng.price
+
+    monkeypatch.setattr(analyst, "fetch_candles", candles)
+    monkeypatch.setattr(analyst, "fetch_live", live)
+    return eng
+
+
+def test_takes_outside_pair_and_logs_the_swing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Market prices a 0.4% move; Bitcoin is really moving ~0.0012/min * sqrt(50) ~ 0.85%.
+    eng = _btc_setup(tmp_path, monkeypatch, 0.0006)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = [r for r in eng.datalog.rows("hedge") if r["rule"] == "5"]
+    assert len(pos) == 1 and "outside pair" in pos[0]["profit_note"]
+    sw = json.loads(pos[0]["swing"])
+    assert sw["structure"] == "outside" and sw["lo"] < 100_000 < sw["hi"]
+    assert pos[0]["ratio"] > 1.25 and pos[0]["implied_pct"] == pytest.approx(0.4, rel=0.2)
+    seen = [r for r in eng.datalog.rows("hedge_seen") if r["rule"] == "5" and r["legs"] == 0]
+    assert seen and seen[0]["outcome"].startswith("outside")
+
+
+def test_no_gap_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _btc_setup(tmp_path, monkeypatch, 0.004 / (2 * math.sqrt(50)))  # moves exactly as priced
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert [r for r in eng.datalog.rows("hedge") if r["rule"] == "5"] == []
+    seen = [r for r in eng.datalog.rows("hedge_seen") if r["rule"] == "5"]
+    assert seen[0]["outcome"] == "skip: no gap"
+
+
+def test_never_enters_late(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _btc_setup(tmp_path, monkeypatch, 0.0006, mins=15)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert [r for r in eng.datalog.rows("hedge") if r["rule"] == "5"] == []
+
+
+def test_takes_profit_when_a_level_breaks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _btc_setup(tmp_path, monkeypatch, 0.0006)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = [r for r in eng.datalog.rows("hedge") if r["rule"] == "5"][0]
+    yes_leg = json.loads(pos["legs"])[0]["ticker"]
+    eng.client.get_orderbook = _books_async({yes_leg: {"yes": [[95, 50]], "no": [[3, 50]]}}, eng)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    close = [r for r in eng.datalog.rows("hedge") if r["kind"] == "close"]
+    assert close and close[0]["note"].startswith("take profit") and close[0]["pnl"] > 0
+    assert [r for r in eng.hedge.open.values() if r["rule"] == "5"] == []  # sold, and no re-entry
+
+
+def test_gets_out_late_in_the_losing_zone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _btc_setup(tmp_path, monkeypatch, 0.0006)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = [r for r in eng.datalog.rows("hedge") if r["rule"] == "5"][0]
+    eng.now_fn = lambda: NOW + timedelta(minutes=42)  # 8 minutes left, BTC still inside
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    close = [r for r in eng.datalog.rows("hedge") if r["kind"] == "close"]
+    assert close and "losing zone" in close[0]["note"] and close[0]["id"] == pos["id"]
+    board = hedge.scoreboard([dict(r) for r in eng.datalog.rows("hedge")])
+    assert board["settled"] == 1 and board["open"] == 0
+
+
+def _books_async(over: dict[str, Any], eng: Any) -> Any:
+    old = eng.client.get_orderbook
+
+    async def get(t: str) -> dict[str, Any]:
+        return over[t] if t in over else await old(t)
+
+    return get
+
+
+def test_skips_bets_the_market_is_very_sure_we_lose() -> None:
+    # Tonight's LA bets: market 93-99% sure of the other side. Our odds said ~12%: skip.
+    m = M(mk("T59", "greater", 59, None, 99, 98, label="59° or above"))  # NO costs 2c
+    assert hedge.odds_ideas("EV", "C", [m], {"T59": 0.10}, Ws()) == []
+    pair = [M(mk("T55", "greater", 55, None, 98, 97, label="55° or above")),
+            M(mk("T56", "greater", 56, None, 4, 3, label="56° or above"))]  # fmt: skip
+    ideas = hedge.odds_ideas("EV", "C", pair, {"T55": 0.5, "T56": 0.4}, Ws())
+    assert [i for i in ideas if len(i.legs) == 2] == []
