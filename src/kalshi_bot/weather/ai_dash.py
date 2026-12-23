@@ -110,7 +110,7 @@ charts and what the bot did.</div><div id=list></div></div>
 <a href="/download/ai.csv">AI calls CSV</a> ·
 <a href="/download/chart.csv">Chart test CSV</a> ·
 <a href="/download/weather_claude.csv">Weather Claude CSV</a> · </span>
-<a href="/download/hedge.csv">Hourly bets CSV</a></p>
+<a href="/download/hedge.csv">Hourly bets CSV</a> · <span class=sub>v1.1</span></p>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
