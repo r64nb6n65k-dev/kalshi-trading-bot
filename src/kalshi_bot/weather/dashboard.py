@@ -569,7 +569,8 @@ class _Handler(BaseHTTPRequestHandler):
                 cols = ["t", "type", "kind", "outcome", "rule", "category", "event", "n", "size",
                         "prices", "edge_cents", "p_hole", "cost_cents", "payout_min", "payout",
                         "pnl", "profit_note", "note", "implied_hole", "coin_price", "sigma_min",
-                        "sigma_2h", "sigma_24h", "minutes_left", "move_expected_pct", "legs",
+                        "sigma_2h", "sigma_24h", "minutes_left", "move_expected_pct", "structure",
+                        "real_pct", "implied_pct", "ratio", "swing", "close", "legs",
                         "id"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "hedge.csv")
             if path == "/download/ai.csv":

@@ -22,6 +22,15 @@ Rule 4 - wins most of the time, rare capped loss. The bot works out its OWN odds
   <= ``hedge_max_hole``, worst loss <= ``hedge_max_loss_x`` x the win, and
   expected profit after fees >= ``hedge_min_ev_cents`` a contract.
 
+  Skipped when the market's own prices say we lose more than
+  ``hedge_max_market_against`` of the time. (Crypto is off here by default: rule 5.)
+Rule 5 - Bitcoin swing. Reads from the ladder how big a move the market is pricing
+  and compares it with how much Bitcoin is really moving (last 2 hours + last 24).
+  Moving clearly more -> outside pair (wins on a big move); clearly less -> inside
+  pair (wins if it sits still); about the same -> no bet. Never enters with under
+  20 minutes left. Managed: sells when the legs are worth ~90% of the best payout,
+  and sells with 10 minutes left if Bitcoin is in the losing zone.
+
 Only markets that close within ``hedge_max_days`` are used.
 
 Screening uses Kalshi's market summary; every trade is re-checked on the live
@@ -252,6 +261,8 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
         idea.p_hole = round(p_lose, 4)
         idea.extra = {"win": round(win, 2), "loss": round(loss, 2), "ev": round(ev_c, 2),
                       "implied_hole": round(1 - sum(lg.price for lg in idea.legs) / 100, 3)}  # fmt: skip
+        if idea.extra["implied_hole"] > ws.hedge_max_market_against:
+            return  # the market is very sure we lose: it usually knows something we don't
         if (win > 0 and p_lose <= ws.hedge_max_hole and loss <= ws.hedge_max_loss_x * win
                 and ev_c >= ws.hedge_min_ev_cents):  # fmt: skip
             out.append(idea)
@@ -284,11 +295,91 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
     return out
 
 
+
+# -- rule 5: Bitcoin swing (real swing vs the swing the market is pricing) ------------
+def implied_swing(ms: list[Market], price: float) -> float | None:
+    """How big a move (log, whole period) the ladder's prices assume: median over levels
+    priced 8-92c of ln(price/level) / z(price)."""
+    out: list[float] = []
+    for m in ms:
+        if m.strike_type not in ABOVE or m.floor_strike is None or not m.yes_ask or not m.yes_bid:
+            continue
+        q = (float(m.yes_ask) + float(m.yes_bid)) / 200
+        if not 0.08 <= q <= 0.92 or abs(q - 0.5) < 0.02:
+            continue
+        gap = math.log(price / float(m.floor_strike))
+        z = statistics.NormalDist().inv_cdf(q)
+        if gap * z > 0:
+            out.append(gap / z)
+    return statistics.median(out) if len(out) >= 2 else None
+
+
+def swing_ideas(ev: str, ms: list[Market], price: float, real: float, implied: float,
+                ws: Any) -> tuple[str, list[Idea]]:  # fmt: skip
+    """Rule 5. real/implied = whole-period log moves. Outside pair when Bitcoin really
+    moves more than priced, inside pair when less, nothing when about the same."""
+    ratio = real / implied
+    if ratio >= 1 + ws.hedge_swing_gap:
+        structure = "outside"
+    elif ratio <= 1 / (1 + ws.hedge_swing_gap):
+        structure = "inside"
+    else:
+        return "no gap", []
+    k, rate = ws.sure_contracts, ws.fee_rate
+    lad = [m for way, g in ladder_groups(ms) if way == "up" for _, m in g
+           if m.strike_type in ABOVE and m.floor_strike is not None]  # fmt: skip
+    lad.sort(key=lambda m: float(m.floor_strike or 0))
+
+    def up(level: float) -> float:
+        z = math.log(price / level) / real
+        return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+    out: list[Idea] = []
+    for lo, hi in combinations(lad, 2):
+        a, b = float(lo.floor_strike or 0), float(hi.floor_strike or 0)
+        if not a < price < b or lo.close_time != hi.close_time:
+            continue
+        p_in = max(up(a) - up(b), 0.0)  # chance it ends between the two levels
+        if structure == "outside":  # YES above hi + NO above lo: $1 outside, $0 inside
+            y, n = int(hi.yes_ask or 0), no_ask(lo)
+            legs = [Leg(hi.ticker, Side.YES, y, label=f"YES {hi.yes_sub_title or ''}"),
+                    Leg(lo.ticker, Side.NO, n, label=f"NO {lo.yes_sub_title or ''}")]  # fmt: skip
+            pay_in, pay_out = 0, 100
+        else:  # YES above lo + NO above hi: $2 inside, $1 outside
+            y, n = int(lo.yes_ask or 0), no_ask(hi)
+            legs = [Leg(lo.ticker, Side.YES, y, label=f"YES {lo.yes_sub_title or ''}"),
+                    Leg(hi.ticker, Side.NO, n, label=f"NO {hi.yes_sub_title or ''}")]  # fmt: skip
+            pay_in, pay_out = 200, 100
+        if not y or not n:
+            continue
+        idea = Idea("5", ev, "Crypto", legs, min(pay_in, pay_out),
+                    f"BTC {structure} pair: {'wins on a big move' if structure == 'outside' else 'wins if it sits still'}")  # fmt: skip
+        idea.p_hole = round(p_in if structure == "outside" else 1 - p_in, 4)
+        idea.extra = {"structure": structure, "lo": a, "hi": b, "p_in": p_in,
+                      "pay_in": pay_in, "pay_out": pay_out, "ratio": round(ratio, 3)}  # fmt: skip
+        if swing_check(idea, k, rate, ws):
+            out.append(idea)
+    return structure, out
+
+
+def swing_check(idea: Idea, n: int, rate: float, ws: Any) -> bool:
+    """Win, loss and expected profit (cents a contract, after fees) with our odds."""
+    x = idea.extra
+    cost = idea.cost(n, rate) / n
+    p = x["p_in"]
+    ev_c = p * x["pay_in"] + (1 - p) * x["pay_out"] - cost
+    win = max(x["pay_in"], x["pay_out"]) - cost
+    loss = cost - min(x["pay_in"], x["pay_out"])
+    x.update({"win": round(win, 2), "loss": round(loss, 2), "ev": round(ev_c, 2)})
+    return win > 0 and loss <= ws.hedge_max_loss_x * max(win, 0.01) and ev_c >= ws.hedge_min_ev_cents
+
+
 # -- the scanner ----------------------------------------------------------------------
 class HedgeScanner:
     def __init__(self, engine: Any) -> None:
         self.e = engine
         self.open: dict[str, dict[str, Any]] = {}  # position id -> row
+        self.closed: set[tuple[str, str]] = set()  # (event, rule) sold early: no re-entry
         self.seen_at: dict[str, datetime] = {}
         self.status: dict[str, Any] = {}
         self._rebuilt = False
@@ -299,10 +390,14 @@ class HedgeScanner:
             pid = str(r.get("id"))
             if r.get("kind") == "open":
                 self.open[pid] = r
-            elif r.get("kind") == "settle":
+            elif r.get("kind") in ("settle", "close"):
                 self.open.pop(pid, None)
+                if r.get("kind") == "close":
+                    self.closed.add((str(r.get("event")), str(r.get("rule"))))
 
     def _holding_event(self, ev: str, rule: str) -> bool:
+        if (ev, rule) in self.closed:
+            return True
         return any(r.get("event") == ev and r.get("rule") == rule for r in self.open.values())
 
     async def cycle(self, http: Any) -> None:
@@ -312,6 +407,10 @@ class HedgeScanner:
         if not self._rebuilt:
             self._rebuild()
         await self._settle()
+        try:
+            await self._manage(http, now)
+        except Exception:  # noqa: BLE001
+            logger.exception("hedge: managing swing bets failed")
         try:
             evs = await e.client.get_all_events(status="open", with_nested_markets="true")
         except Exception as exc:  # noqa: BLE001
@@ -351,7 +450,10 @@ class HedgeScanner:
             if coin:
                 if coin not in coins:
                     coins[coin] = await self._coin(http, coin, now)
-                if coins[coin]:
+                if coin in ws.hedge_swing_coins and ws.hedge_swing and coins[coin]:
+                    ideas += self._swing(et, ms, coins[coin], now)  # type: ignore[arg-type]
+                    continue
+                if ws.hedge_crypto_odds and coins[coin]:
                     price, sigma, info = coins[coin]  # type: ignore[misc]
                     probs = coin_probs(ms, price, sigma, now, ws.hedge_vol_mult)
                     source = f"{coin} ${price:,.2f}"
@@ -378,7 +480,8 @@ class HedgeScanner:
                             "ideas": len(ideas)})  # fmt: skip
         # Best locked profit first; one position per event and rule.
         n0 = ws.sure_contracts
-        ideas.sort(key=lambda i: -(i.extra.get("ev", 0) if i.rule == "4" else i.locked(n0, ws.fee_rate) / n0))
+        ideas.sort(key=lambda i: -(i.extra.get("ev", 0) if i.rule in ("4", "5")
+                                   else i.locked(n0, ws.fee_rate) / n0))  # fmt: skip
         done: set[tuple[str, str]] = set()
         checks = 0
         for idea in ideas:
@@ -435,8 +538,10 @@ class HedgeScanner:
                         a, b = grid.temp_at(now), grid.temp_at(target)
                         if a is not None and b is not None:
                             change = b - a
-                    mu = sum(temps) / len(temps) + change
-                    sigma = min(hourly_sigma(lead_h), 1.0 + 1.5 * lead_h)
+                    # Temperatures move little within an hour and the forecast's hour-to-hour
+                    # change is often off, so trust it only partly and keep the spread tight.
+                    mu = sum(temps) / len(temps) + e.ws.hedge_wx_change_weight * change
+                    sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h)
                     src = f"now {sum(temps) / len(temps):.1f}F, ~{mu:.1f}F at the reading"
             if mu is None and grid is not None:
                 mu = grid.temp_at(target)
@@ -510,7 +615,13 @@ class HedgeScanner:
         n = min([ws.sure_contracts, *sizes])
         if n < 1:
             return self._seen(idea, now, 0, "too small")
-        if idea.rule == "4":
+        if idea.rule == "5":
+            if not swing_check(idea, n, ws.fee_rate, ws):
+                return self._seen(idea, now, n, "gone (live book worse)")
+            x = idea.extra
+            profit_note = (f"{x['structure']} pair: wins ${x['win'] * n / 100:.2f}, worst case "
+                           f"-${x['loss'] * n / 100:.2f}, expected {x['ev']:+.1f}c a contract")  # fmt: skip
+        elif idea.rule == "4":
             cost = idea.cost(n, ws.fee_rate) / n
             win = idea.payout_min - cost
             p = idea.p_hole or 0.0
@@ -527,9 +638,12 @@ class HedgeScanner:
         self._seen(idea, now, n, "taken")
         pid = f"{idea.event}|{idea.rule}|{now.isoformat(timespec='seconds')}"
         row = {"id": pid, "kind": "open", "rule": idea.rule, "event": idea.event,
+               "close": idea.extra.get("close"),
                "category": idea.category, "n": n, "note": idea.note, "profit_note": profit_note,
                "cost_cents": idea.cost(n, ws.fee_rate), "payout_min": idea.payout_min * n,
-               "p_hole": idea.p_hole, **self._math(idea), "legs": json.dumps([{"ticker": lg.ticker, "side": lg.side.value,
+               "p_hole": idea.p_hole, **self._math(idea),
+               "swing": json.dumps({k: idea.extra[k] for k in ("structure", "lo", "hi", "pay_in", "pay_out")})
+               if idea.rule == "5" else None, "legs": json.dumps([{"ticker": lg.ticker, "side": lg.side.value,
                                                             "price": lg.price, "label": lg.label}
                                                            for lg in idea.legs])}  # fmt: skip
         self.e.datalog.write("hedge", **row)
@@ -553,15 +667,97 @@ class HedgeScanner:
     @staticmethod
     def _math(idea: Idea) -> dict[str, Any]:
         keys = ("coin_price", "sigma_min", "sigma_2h", "sigma_24h", "minutes_left",
-                "move_expected_pct", "implied_hole")  # fmt: skip
+                "move_expected_pct", "implied_hole", "structure", "real_pct", "implied_pct",
+                "ratio")  # fmt: skip
         return {k: idea.extra[k] for k in keys if idea.extra.get(k) is not None}
 
     def _edge(self, idea: Idea, n: int) -> float | None:
-        """Profit a contract after fees (locked for rules 1-2, expected for rule 4)."""
-        if idea.rule == "4":
+        """Profit a contract after fees (locked for rules 1-2, expected for rules 4-5)."""
+        if idea.rule in ("4", "5"):
             return idea.extra.get("ev")
         k = n or self.e.ws.sure_contracts
         return round(idea.locked(k, self.e.ws.fee_rate) / k, 2)
+
+    def _swing(self, et: str, ms: list[Market], coin: tuple[float, float, dict[str, Any]],
+               now: datetime) -> list[Idea]:  # fmt: skip
+        """Rule 5 for one Bitcoin ladder event (logs what it saw every time)."""
+        ws = self.e.ws
+        price, sigma, info = coin
+        close = min((c for m in ms if (c := parse_ts(m.close_time))), default=None)
+        mins = (close - now).total_seconds() / 60 if close else 0.0
+        implied = implied_swing(ms, price)
+        real = sigma * math.sqrt(max(mins, 0.5))
+        base = {"coin_price": price, "minutes_left": round(mins, 1),
+                "real_pct": round(100 * real, 3),
+                "implied_pct": round(100 * implied, 3) if implied else None,
+                "ratio": round(real / implied, 3) if implied else None,
+                "sigma_2h": info.get("sigma_2h"), "sigma_24h": info.get("sigma_24h")}  # fmt: skip
+        if mins < ws.hedge_swing_min_minutes:
+            return []  # never enter late: little time left to move
+        if implied is None:
+            self._swing_seen(et, now, base, "skip: ladder too thin to read")
+            return []
+        structure, ideas = swing_ideas(et, ms, price, real, implied, ws)
+        for i in ideas:
+            i.extra.update(base)
+            i.extra["close"] = close.isoformat() if close else None
+        self._swing_seen(et, now, {**base, "structure": structure},
+                         "skip: no gap" if structure == "no gap"
+                         else f"{structure}: {len(ideas)} pairs pass" if ideas
+                         else f"{structure}: no pair passes the limits")  # fmt: skip
+        return ideas
+
+    def _swing_seen(self, et: str, now: datetime, info: dict[str, Any], outcome: str) -> None:
+        key = f"{et}|5|look"
+        last = self.seen_at.get(key)
+        if last is not None and (now - last).total_seconds() < 600:
+            return
+        self.seen_at[key] = now
+        self.e.datalog.write("hedge_seen", rule="5", event=et, category="Crypto", legs=0,
+                             prices="", size=0, edge_cents=None, p_hole=None,
+                             outcome=outcome, **{k: v for k, v in info.items() if v is not None})  # fmt: skip
+
+    async def _manage(self, http: Any, now: datetime) -> None:
+        """Open Bitcoin swing bets: take profit near the best payout; get out late if
+        it's sitting in the losing zone."""
+        ws = self.e.ws
+        mine = [(pid, r) for pid, r in self.open.items() if r.get("rule") == "5" and r.get("swing")]
+        if not mine:
+            return
+        coin = await self._coin(http, "BTC", now)
+        price = coin[0] if coin else None
+        for pid, r in mine:
+            sw = json.loads(str(r["swing"]))
+            legs = json.loads(str(r.get("legs") or "[]"))
+            n = int(r["n"])
+            bids: list[int] = []
+            for lg in legs:
+                try:
+                    q = book_quotes(await self.e.client.get_orderbook(lg["ticker"]), Side(lg["side"]))
+                except Exception:  # noqa: BLE001
+                    q = None
+                bids.append(int(q[2]) if q and q[2] else 0)
+            best = max(sw["pay_in"], sw["pay_out"])
+            close = parse_ts(str(r.get("close") or ""))
+            mins = (close - now).total_seconds() / 60 if close else None
+            why = None
+            if sum(bids) >= ws.hedge_swing_take * best:
+                why = f"take profit: both legs worth {sum(bids)}c of a possible {best}c"
+            elif mins is not None and mins <= ws.hedge_swing_exit_minutes and price is not None:
+                inside = sw["lo"] < price < sw["hi"]
+                losing = inside if sw["structure"] == "outside" else not inside
+                if losing:
+                    why = f"{mins:.0f} min left and BTC ${price:,.0f} is in the losing zone: get out"
+            if why is None:
+                continue
+            proceeds = sum(b * n - (fee_cents(b, n, ws.fee_rate) if b else 0) for b in bids)
+            pnl = proceeds - int(r["cost_cents"])
+            self.e.datalog.write("hedge", id=pid, kind="close", rule="5", event=r.get("event"),
+                                 category=r.get("category"), n=n, payout=proceeds, pnl=pnl,
+                                 note=why, coin_price=price)  # fmt: skip
+            self.open.pop(pid, None)
+            self.closed.add((str(r.get("event")), "5"))
+            logger.warning("HEDGE CLOSE %s -> %+dc (%s)", pid, pnl, why)
 
     async def _settle(self) -> None:
         for pid, row in list(self.open.items()):
@@ -589,7 +785,7 @@ class HedgeScanner:
 
 def scoreboard(rows: list[dict[str, Any]]) -> dict[str, Any]:
     opens = {str(r.get("id")): r for r in rows if r.get("kind") == "open"}
-    settles = [r for r in rows if r.get("kind") == "settle"]
+    settles = [r for r in rows if r.get("kind") in ("settle", "close")]
     by: dict[str, dict[str, Any]] = {}
     for r in settles:
         b = by.setdefault(str(r.get("rule")), {"settled": 0, "wins": 0, "pnl_cents": 0})

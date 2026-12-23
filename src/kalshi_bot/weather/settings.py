@@ -204,6 +204,37 @@ class WeatherSettings(BaseModel):
         default=True, description="Hedge rule 4: bets that win most of the time, from our own "
         "odds (crypto prices, hourly temps, daily highs/lows). Not guaranteed.",
     )
+    hedge_crypto_odds: bool = Field(
+        default=False, description="Rule 4 on crypto (old single-formula odds). Replaced by "
+        "rule 5 for the swing coins.",
+    )
+    hedge_swing: bool = Field(
+        default=True, description="Rule 5: Bitcoin swing pairs (real swing vs the market's)."
+    )
+    hedge_swing_coins: list[str] = Field(default_factory=lambda: ["BTC"])
+    hedge_swing_gap: float = Field(
+        default=0.25, ge=0, description="Rule 5: bet only when the real swing is this much "
+        "bigger (outside pair) or smaller (inside pair) than the market's.",
+    )
+    hedge_swing_min_minutes: float = Field(
+        default=20.0, ge=0, description="Rule 5: never enter with fewer minutes left than this."
+    )
+    hedge_swing_exit_minutes: float = Field(
+        default=10.0, ge=0, description="Rule 5: with this many minutes left, sell if in the "
+        "losing zone.",
+    )
+    hedge_swing_take: float = Field(
+        default=0.9, gt=0, le=1, description="Rule 5: sell when the legs are worth this share "
+        "of the best payout.",
+    )
+    hedge_wx_change_weight: float = Field(
+        default=0.5, ge=0, le=1, description="Rule 4 hourly temps: how much of the forecast's "
+        "change to the reading hour to trust.",
+    )
+    hedge_max_market_against: float = Field(
+        default=0.75, gt=0, le=1, description="Rule 4: skip a bet when the market's own prices "
+        "say we lose more often than this.",
+    )
     hedge_max_days: float = Field(
         default=1.0, gt=0, description="Hedge: only markets that close within this many days."
     )
