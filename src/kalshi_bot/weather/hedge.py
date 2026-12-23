@@ -41,6 +41,7 @@ buy. Each leg is a separate taker order with its own fee. Rows: "hedge_seen"
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -51,7 +52,8 @@ from datetime import datetime, timedelta
 from itertools import combinations
 from typing import Any
 
-from kalshi_bot.exchange.models import Market, Side
+from kalshi_bot.exchange.models import (Action, Market, OrderRequest, OrderType, Side,
+                                         TimeInForce)  # fmt: skip
 from kalshi_bot.weather import analyst
 from kalshi_bot.weather.fees import fee_cents
 from kalshi_bot.weather.fifteen import book_quotes
@@ -401,6 +403,8 @@ class HedgeScanner:
         self.status: dict[str, Any] = {}
         self._rebuilt = False
         self.readings: dict[str, float] = {}  # hourly event -> live reading used for its odds
+        self.ex_idx: dict[str, int | None] = {}  # ticker -> exchange_index (for real orders)
+        self._live_ids: set[str] = set()
 
     def _rebuild(self) -> None:
         self._rebuilt = True
@@ -451,6 +455,7 @@ class HedgeScanner:
                 close = parse_ts(m.close_time)
                 if tradable(m, now) and close is not None and close <= horizon:
                     ms.append(m)
+                    self.ex_idx[m.ticker] = m.exchange_index
             if len(ms) < 2:
                 continue
             n_events += 1
@@ -654,9 +659,14 @@ class HedgeScanner:
                 return self._seen(idea, now, 0, "gone (nobody selling one leg)")
             lg.price, lg.size = int(q[0]), int(q[1])
             sizes.append(lg.size)
-        n = min([ws.sure_contracts, *sizes])
+        live = self.live
+        n = min([ws.hedge_live_contracts if live else ws.sure_contracts, *sizes])
         if n < 1:
             return self._seen(idea, now, 0, "too small")
+        if live:
+            why_not = await self._live_blocked(idea, n, now)
+            if why_not:
+                return self._seen(idea, now, n, f"live: {why_not}")
         if idea.rule == "5":
             if not swing_check(idea, n, ws.fee_rate, ws):
                 return self._seen(idea, now, n, "gone (live book worse)")
@@ -677,9 +687,14 @@ class HedgeScanner:
             if locked <= 0:
                 return self._seen(idea, now, n, "gone (live book worse)")
             profit_note = f"locked profit ${locked / 100:.2f}"
-        self._seen(idea, now, n, "taken")
         pid = f"{idea.event}|{idea.rule}|{now.isoformat(timespec='seconds')}"
+        if live:
+            n = await self._live_open(idea, n, pid, now)
+            if n < 1:
+                return self._seen(idea, now, 0, "live: orders didn't fill")
+        self._seen(idea, now, n, "taken")
         row = {"id": pid, "kind": "open", "rule": idea.rule, "event": idea.event,
+               "mode": "live" if live else "paper",
                "close": idea.extra.get("close"),
                "category": idea.category, "n": n, "note": idea.note, "profit_note": profit_note,
                "cost_cents": idea.cost(n, ws.fee_rate), "payout_min": idea.payout_min * n,
@@ -692,6 +707,154 @@ class HedgeScanner:
         self.open[pid] = row
         logger.warning("HEDGE rule %s %s x%d: %s", idea.rule, idea.event, n, profit_note)
         return True
+
+    # -- live trading (real orders) ---------------------------------------------------
+    @property
+    def live(self) -> bool:
+        """Real orders only with --live, KALSHI_DRY_RUN=false AND hedge_live=true."""
+        return self.e.mode == "live" and bool(self.e.ws.hedge_live)
+
+    def _live_rows(self) -> list[dict[str, Any]]:
+        return [r for r in self.e.datalog.rows("hedge") if r.get("mode") == "live"
+                or str(r.get("id")) in self._live_ids]  # fmt: skip
+
+    def live_lost_today(self, now: datetime) -> int:
+        """Cents lost (positive) on finished live bets today (UTC day)."""
+        day = now.date().isoformat()
+        pnl = sum(int(r.get("pnl") or 0) for r in self._live_rows()
+                  if r.get("kind") in ("settle", "close") and str(r.get("t", "")).startswith(day))  # fmt: skip
+        return max(-pnl, 0)
+
+    def live_open_cents(self) -> int:
+        return sum(int(r.get("cost_cents") or 0) for r in self.open.values() if r.get("mode") == "live")
+
+    async def _held(self, ticker: str, side: Side) -> int | None:
+        """Contracts of ``side`` Kalshi says we really hold (None = couldn't check)."""
+        try:
+            pos = await self.e.client.get_positions(ticker=ticker)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("hedge live: positions lookup failed for %s: %s", ticker, exc)
+            return None
+        net = sum(p.position for p in pos if p.ticker == ticker)
+        return max(net, 0) if side is Side.YES else max(-net, 0)
+
+    async def _live_blocked(self, idea: Idea, n: int, now: datetime) -> str | None:
+        ws = self.e.ws
+        if self.live_lost_today(now) >= ws.hedge_live_daily_loss_cents:
+            self.status["error"] = "Live daily loss limit reached: no new bets until tomorrow."
+            return "daily loss limit reached"
+        if self.live_open_cents() + idea.cost(n, ws.fee_rate) > ws.hedge_live_max_open_cents:
+            return "too much money already in open bets"
+        for lg in idea.legs:  # never double up (e.g. after a restart)
+            for side in (Side.YES, Side.NO):
+                held = await self._held(lg.ticker, side)
+                if held is None:
+                    return "couldn't check Kalshi positions"
+                if held:
+                    return f"already holding {lg.ticker} on Kalshi"
+        return None
+
+    async def _order(self, ticker: str, side: Side, action: Action, n: int,
+                     price: int) -> tuple[int, int]:  # fmt: skip
+        """One immediate-or-cancel limit order. Returns (filled, price a contract)."""
+        o = OrderRequest(ticker=ticker, action=action, side=side, count=n, type=OrderType.LIMIT,
+                         yes_price=price if side is Side.YES else None,
+                         no_price=price if side is Side.NO else None,
+                         time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+                         exchange_index=self.ex_idx.get(ticker))  # fmt: skip
+        try:
+            resp = await self.e.client.create_order(o)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("hedge live: %s %s %s x%d @%dc failed: %s", action.value, side.value,
+                         ticker, n, price, exc)  # fmt: skip
+            self.e.datalog.write("hedge_order", ticker=ticker, side=side.value,
+                                 action=action.value, n=n, price=price, filled=0,
+                                 error=str(exc)[:200])  # fmt: skip
+            return 0, price
+        filled = int(resp.fill_count or 0)
+        got = int(resp.outcome_fill_price or price)
+        self.e.datalog.write("hedge_order", ticker=ticker, side=side.value, action=action.value,
+                             n=n, price=price, filled=filled, fill_price=got,
+                             order_id=resp.order_id)  # fmt: skip
+        return filled, got
+
+    async def _live_sell(self, ticker: str, side: Side, n: int) -> tuple[int, int]:
+        """Sell ``n`` at the live bid (up to 3 tries, 1c lower each time). Returns
+        (sold, total cents received before fees)."""
+        sold = proceeds = 0
+        for attempt in range(3):
+            left = n - sold
+            if left <= 0:
+                break
+            try:
+                q = book_quotes(await self.e.client.get_orderbook(ticker), side)
+            except Exception:  # noqa: BLE001
+                q = None
+            bid = int(q[2]) if q and q[2] else 0
+            if not bid:
+                break
+            got_n, got = await self._order(ticker, side, Action.SELL, left, max(1, bid - attempt))
+            sold += got_n
+            proceeds += got_n * got
+        return sold, proceeds
+
+    async def _live_open(self, idea: Idea, n: int, pid: str, now: datetime) -> int:
+        """Buy every leg for real at the price just checked (never higher). If the legs
+        fill unevenly, sell the extra right away so we only keep matched pairs.
+        Returns how many full sets we hold (0 = nothing kept)."""
+        ws = self.e.ws
+        fills: list[tuple[Leg, int, int]] = []
+        want = n
+        for lg in idea.legs:
+            filled, got = await self._order(lg.ticker, lg.side, Action.BUY, want, lg.price)
+            fills.append((lg, filled, got))
+            if not filled:
+                break  # a leg missed: don't buy the rest (what we have is unwound below)
+            want = min(want, filled)  # next legs only need to match what we already got
+        keep = min(f for _, f, _ in fills) if len(fills) == len(idea.legs) else 0
+        # Confirm with Kalshi what we really hold.
+        for i, (lg, filled, got) in enumerate(fills):
+            held = await self._held(lg.ticker, lg.side)
+            waits = 0
+            while held is not None and held != filled and waits < 3:
+                await asyncio.sleep(ws.ai_sell_check_delay)  # Kalshi can lag a second
+                held = await self._held(lg.ticker, lg.side)
+                waits += 1
+            if held is not None and held != filled:
+                msg = f"{lg.ticker}: order said {filled} filled, Kalshi shows {held}"
+                logger.error("hedge live check: %s", msg)
+                self.e.datalog.write("order_error", ticker=lg.ticker, reason=msg)
+                fills[i] = (lg, held, got)
+        if len(fills) == len(idea.legs):
+            keep = min(f for _, f, _ in fills)
+        # Unwind anything beyond the matched sets, and record what it cost.
+        for lg, filled, got in fills:
+            extra = filled - keep
+            if extra <= 0:
+                continue
+            sold, proceeds = await self._live_sell(lg.ticker, lg.side, extra)
+            fee_in = fee_cents(got, extra, ws.fee_rate)
+            fee_out = fee_cents(proceeds // sold, sold, ws.fee_rate) if sold else 0
+            uid = f"{pid}|unwind|{lg.ticker}"
+            self._live_ids.add(uid)
+            self.e.datalog.write("hedge", id=uid, kind="open", mode="live", rule=idea.rule,
+                                 event=idea.event, category=idea.category, n=extra,
+                                 note="half-filled hedge: extra leg sold right away",
+                                 cost_cents=got * extra + fee_in, payout_min=0,
+                                 legs=json.dumps([{"ticker": lg.ticker, "side": lg.side.value,
+                                                   "price": got, "label": lg.label}]))  # fmt: skip
+            self.e.datalog.write("hedge", id=uid, kind="close", mode="live", rule=idea.rule,
+                                 event=idea.event, category=idea.category, n=extra,
+                                 payout=proceeds - fee_out,
+                                 pnl=proceeds - fee_out - (got * extra + fee_in),
+                                 note=f"unwound: sold {sold} of {extra}"
+                                 + ("" if sold == extra else " (rest rides to settlement)"))  # fmt: skip
+            if sold < extra:
+                self.e.datalog.write("order_error", ticker=lg.ticker,
+                                     reason=f"unwind sold only {sold} of {extra}")  # fmt: skip
+        for lg, _, got in fills:
+            lg.price = got  # record what we really paid
+        return keep
 
     def _seen(self, idea: Idea, now: datetime, n: int, outcome: str) -> bool:
         key = f"{idea.event}|{idea.rule}|{outcome}"
@@ -792,9 +955,18 @@ class HedgeScanner:
                     why = f"{mins:.0f} min left and BTC ${price:,.0f} is in the losing zone: get out"
             if why is None:
                 continue
-            proceeds = sum(b * n - (fee_cents(b, n, ws.fee_rate) if b else 0) for b in bids)
+            if r.get("mode") == "live":
+                proceeds = 0
+                for lg in legs:
+                    sold, got = await self._live_sell(lg["ticker"], Side(lg["side"]), n)
+                    proceeds += got - (fee_cents(got // sold, sold, ws.fee_rate) if sold else 0)
+                    if sold < n:
+                        self.e.datalog.write("order_error", ticker=lg["ticker"],
+                                             reason=f"early sale sold only {sold} of {n}")  # fmt: skip
+            else:
+                proceeds = sum(b * n - (fee_cents(b, n, ws.fee_rate) if b else 0) for b in bids)
             pnl = proceeds - int(r["cost_cents"])
-            self.e.datalog.write("hedge", id=pid, kind="close", rule="5", event=r.get("event"),
+            self.e.datalog.write("hedge", id=pid, kind="close", mode=r.get("mode"), rule="5", event=r.get("event"),
                                  category=r.get("category"), n=n, payout=proceeds, pnl=pnl,
                                  note=why, coin_price=price)  # fmt: skip
             self.open.pop(pid, None)
@@ -818,7 +990,7 @@ class HedgeScanner:
             if not done:
                 continue
             pnl = pay - int(row["cost_cents"])
-            self.e.datalog.write("hedge", id=pid, kind="settle", rule=row.get("rule"),
+            self.e.datalog.write("hedge", id=pid, kind="settle", mode=row.get("mode"), rule=row.get("rule"),
                                  event=row.get("event"), category=row.get("category"),
                                  n=row.get("n"), payout=pay, pnl=pnl)  # fmt: skip
             self.open.pop(pid, None)
@@ -840,6 +1012,7 @@ def bets(rows: list[dict[str, Any]], today: str = "") -> list[dict[str, Any]]:
         end = ends.get(str(r.get("id")))
         series = str(r.get("event") or "").split("-")[0]
         out.append({"t": r.get("t"), "event": r.get("event"), "city": CITY.get(series, series),
+                    "mode": r.get("mode") or "paper",
                     "shape": "pair" if len(legs) == 2 else "single", "n": r.get("n"),
                     "cost_cents": r.get("cost_cents"), "why": r.get("note"),
                     "legs": [f"{lg['side'].upper()} {lg.get('label', '').split(' ', 1)[-1]} @{lg['price']}¢"

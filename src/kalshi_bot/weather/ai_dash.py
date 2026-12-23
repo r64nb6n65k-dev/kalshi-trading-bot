@@ -135,15 +135,16 @@ $('hsec').style.display=h.on?'':'none';
 const others=d.ai_on||(d.chart||{}).on||(d.wx||{}).on;
 $('oldcsv').style.display=others?'':'none';
 if(h.on){
-if(!others){$('h1').textContent='🌡️ Hourly temperature bets';$('status').textContent=`${hs.odds_events||0} hourly markets with live odds last check`+(hs.checked_at?` · checked ${ct(hs.checked_at)}`:'');}
+$('hwarn').innerHTML='';
+if(!others){$('h1').textContent='🌡️ Hourly temperature bets';$('mode').textContent=h.live?'LIVE':'PAPER';$('mode').style.background=h.live?'#b91c1c':'';$('status').textContent=`${hs.odds_events||0} hourly markets with live odds last check`+(hs.checked_at?` · checked ${ct(hs.checked_at)}`:'');}
 const sw=(k,l)=>{const v=sh[k]||{};return tile(l,v.settled?`${v.wins}–${v.settled-v.wins} · ${money(v.pnl_cents)}`:'-')};
 $('htiles').innerHTML=tile('Paper profit (after fees)',money(hb.pnl_cents||0),hb.pnl_cents>0?'pos':hb.pnl_cents<0?'neg':'')+
 tile('Today',money(h.today_pnl||0),h.today_pnl>0?'pos':h.today_pnl<0?'neg':'')+
 tile('Won – Lost',`${hb.wins||0} – ${(hb.settled||0)-(hb.wins||0)}`)+tile('Win rate',hb.settled?Math.round(100*hb.wins/hb.settled)+'%':'-')+
 sw('single','Single bets')+sw('pair','Hedged pairs')+
 tile('Open now',hb.open||0)+tile('Money in open bets',`$${((hb.invested_open_cents||0)/100).toFixed(2)}`);
-$('hwarn').innerHTML=hs.error?`<div class=warn>⚠️ ${esc(hs.error)}</div>`:'';
-$('hpos').innerHTML=(h.bets||[]).map(b=>`<div class=call>${ct(b.t)} · <b>${esc(b.city)}</b> · ${b.shape==='pair'?'hedged pair':'single'} · ×${b.n} · cost $${((b.cost_cents||0)/100).toFixed(2)} → `+
+$('hwarn').innerHTML=(h.live?`<div class=warn>🔴 LIVE: real orders, ${h.live_size} contracts a bet. Lost today $${((h.live_lost_today||0)/100).toFixed(2)} of the $${((h.live_limit||0)/100).toFixed(2)} daily limit · $${((h.live_open||0)/100).toFixed(2)} of $${((h.live_max_open||0)/100).toFixed(2)} in open live bets.</div>`:'')+(hs.error?`<div class=warn>⚠️ ${esc(hs.error)}</div>`:'');
+$('hpos').innerHTML=(h.bets||[]).map(b=>`<div class=call>${ct(b.t)} · ${b.mode==='live'?'<span class=tag style="background:#b91c1c;color:#fff">LIVE</span> ':''}<b>${esc(b.city)}</b> · ${b.shape==='pair'?'hedged pair':'single'} · ×${b.n} · cost $${((b.cost_cents||0)/100).toFixed(2)} → `+
 (b.pnl==null?'<b>open</b>':`<b>${b.how==='close'?'sold early':'settled'}</b> <span class="${b.pnl>0?'pos':'neg'}">${money(b.pnl)}</span>`)+
 `<div class=why>${b.legs.map(esc).join(' + ')}${b.why?' · '+esc((b.why.match(/\\(([^)]*)\\)\\s*$/)||[])[1]||''):''}</div></div>`).join('')||'<div class=empty>No bets yet.</div>';}
 const w=d.wx||{},wb=w.board||{},ws_=w.status||{};
