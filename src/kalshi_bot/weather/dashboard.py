@@ -108,7 +108,7 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
              "live_open": engine.hedge.live_open_cents() if hasattr(engine, "hedge") else 0,
              "live_limit": engine.ws.hedge_live_daily_loss_cents,
              "live_max_open": engine.ws.hedge_live_max_open_cents,
-             "live_size": engine.ws.hedge_live_contracts,
+             "live_size": engine.ws.hedge_live_contracts or engine.ws.sure_contracts,
              "positions": sorted(hpos, key=lambda r: str(r.get("t", "")), reverse=True)[:30],
              "seen": hseen[:25], "tally": sorted(tally.items(), key=lambda kv: -kv[1])[:15]}  # fmt: skip
     return {"ai_on": engine.ws.ai, "ai_status": engine.ai_status, "ai_calls": calls[:12],
