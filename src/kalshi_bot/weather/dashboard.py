@@ -87,7 +87,13 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
           "budget": engine.ws.wx_ai_budget_cents}  # fmt: skip
     from kalshi_bot.weather.hedge import scoreboard as hedge_board
 
-    hrows = recent_rows(engine.datalog.dir, {"hedge", "hedge_seen"}, max_files=10_000)
+    hrows = recent_rows(engine.datalog.dir, {"hedge", "hedge_seen", "hedge_look"}, max_files=10_000)
+    looks_all = sorted((r for r in hrows if r.get("type") == "hedge_look"),
+                       key=lambda r: str(r.get("t", "")), reverse=True)  # fmt: skip
+    latest_by_city: dict[str, dict[str, Any]] = {}
+    for r in looks_all:
+        latest_by_city.setdefault(str(r.get("city")), r)
+    hrows = [r for r in hrows if r.get("type") != "hedge_look"]
     hpos = [r for r in hrows if r.get("type") == "hedge"]
     hseen = sorted((r for r in hrows if r.get("type") == "hedge_seen"),
                    key=lambda r: str(r.get("t", "")), reverse=True)  # fmt: skip
@@ -101,6 +107,7 @@ def _ai_data(engine: WeatherEngine) -> dict[str, Any]:
     hb_list = hedge_bets(hpos, day)
     hedge = {"on": engine.ws.hedge, "status": getattr(getattr(engine, "hedge", None), "status", {}),
              "board": hedge_board(hpos), "bets": hb_list[:40],
+             "why": sorted(latest_by_city.values(), key=lambda r: str(r.get("city"))),
              "today_pnl": sum(int(b["pnl"] or 0) for b in hb_list if b["today"]),
              "live": bool(getattr(getattr(engine, "hedge", None), "live", False)),
              "live_lost_today": engine.hedge.live_lost_today(engine.now_fn())
@@ -576,13 +583,14 @@ class _Handler(BaseHTTPRequestHandler):
                         "did", "reasoning", "searches", "cost_cents", "next_look"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "weather_claude.csv")
             if path == "/download/hedge.csv":
-                rows = recent_rows(self.engine.datalog.dir, {"hedge", "hedge_seen"}, max_files=10_000)
+                rows = recent_rows(self.engine.datalog.dir, {"hedge", "hedge_seen", "hedge_look"},
+                                   max_files=10_000)  # fmt: skip
                 cols = ["t", "type", "kind", "outcome", "rule", "category", "event", "n", "size",
                         "prices", "edge_cents", "p_hole", "cost_cents", "payout_min", "payout",
                         "pnl", "profit_note", "note", "implied_hole", "coin_price", "sigma_min",
                         "sigma_2h", "sigma_24h", "minutes_left", "move_expected_pct", "structure",
                         "real_pct", "implied_pct", "ratio", "swing", "close", "legs",
-                        "id"]  # fmt: skip
+                        "id", "city", "passed", "checked"]  # fmt: skip
                 return self._send(to_csv(rows, cols), "text/csv", "hedge.csv")
             if path == "/download/ai.csv":
                 rows = recent_rows(self.engine.datalog.dir, {"ai"}, max_files=10_000)
