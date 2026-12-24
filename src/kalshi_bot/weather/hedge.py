@@ -224,6 +224,20 @@ def p_above(price: float, level: float, sigma_min: float, minutes: float) -> flo
     return 0.5 * (1 + math.erf(z / math.sqrt(2)))
 
 
+def trend_per_hour(points: list[tuple[datetime, float]]) -> float | None:
+    """Degrees per hour from a straight-line fit of recent readings (None if too few:
+    needs 2+ readings at least 45 minutes apart)."""
+    pts = sorted(points)
+    if len(pts) < 2 or (pts[-1][0] - pts[0][0]).total_seconds() < 45 * 60:
+        return None
+    t0 = pts[0][0]
+    xs = [(t - t0).total_seconds() / 3600 for t, _ in pts]
+    ys = [v for _, v in pts]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / den if den else None
+
+
 def coin_probs(ms: list[Market], price: float, sigma: float, now: datetime,
                vm: float) -> dict[str, float]:  # fmt: skip
     """Chance each coin market finishes YES, from live price and recent moves."""
@@ -566,28 +580,43 @@ class HedgeScanner:
             if lead_h <= 2:
                 temps: list[float] = []
                 idx = await e.hourly_index(series, now)
+                slopes: list[float] = []
+                for icao in HOURLY_STATIONS.get(series, []):
+                    rd = [r for r in await e.obs_icao(icao, now) if r.kind == "inst"
+                          and (now - r.time).total_seconds() <= e.ws.hedge_trend_minutes * 60]  # fmt: skip
+                    if rd and idx is None and (now - max(rd, key=lambda r: r.time).time).total_seconds() <= 40 * 60:
+                        temps.append(max(rd, key=lambda r: r.time).mid_f)
+                    sl = trend_per_hour([(r.time, r.mid_f) for r in rd])
+                    if sl is not None:
+                        slopes.append(sl)
                 if idx is not None:
                     temps = [idx[0]]
-                else:
-                    for icao in HOURLY_STATIONS.get(series, []):
-                        rd = [r for r in await e.obs_icao(icao, now) if r.kind == "inst"
-                              and (now - r.time).total_seconds() <= 40 * 60]  # fmt: skip
-                        if rd:
-                            temps.append(max(rd, key=lambda r: r.time).mid_f)
+                slope = sum(slopes) / len(slopes) if slopes else None
+                if temps and slope is None and e.ws.hedge_wx_need_trend:
+                    return {}, ""  # can't see which way it's heading: don't bet
                 if temps:
-                    change = 0.0
-                    if grid is not None:
-                        a, b = grid.temp_at(now), grid.temp_at(target)
-                        if a is not None and b is not None:
-                            change = b - a
-                    # Temperatures move little within an hour and the forecast's hour-to-hour
-                    # change is often off, so trust it only partly and keep the spread tight.
-                    cap = e.ws.hedge_wx_max_change
-                    change = max(-cap, min(cap, e.ws.hedge_wx_change_weight * change))
-                    self.readings[et] = sum(temps) / len(temps)
-                    mu = sum(temps) / len(temps) + change
-                    sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h)
-                    src = f"now {sum(temps) / len(temps):.1f}F, ~{mu:.1f}F at the reading"
+                    now_t = sum(temps) / len(temps)
+                    self.readings[et] = now_t
+                    if slope is not None:
+                        # Where the readings are actually heading (e.g. a front dropping
+                        # 4-5F an hour), carried forward to the reading, plus more spread
+                        # the faster it's moving.
+                        cap = e.ws.hedge_trend_max_per_hour
+                        slope = max(-cap, min(cap, slope))
+                        mu = now_t + slope * lead_h
+                        sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h) + 0.5 * abs(slope) * lead_h
+                        src = (f"now {now_t:.1f}F, moving {slope:+.1f}F/hr, ~{mu:.1f}F at the reading")
+                    else:
+                        change = 0.0
+                        if grid is not None:
+                            a, b = grid.temp_at(now), grid.temp_at(target)
+                            if a is not None and b is not None:
+                                change = b - a
+                        cap = e.ws.hedge_wx_max_change
+                        change = max(-cap, min(cap, e.ws.hedge_wx_change_weight * change))
+                        mu = now_t + change
+                        sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h)
+                        src = f"now {now_t:.1f}F, ~{mu:.1f}F at the reading"
             if mu is None and grid is not None:
                 mu = grid.temp_at(target)
                 sigma = hourly_sigma(lead_h)
