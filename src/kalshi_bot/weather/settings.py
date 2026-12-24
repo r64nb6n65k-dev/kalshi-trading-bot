@@ -226,6 +226,17 @@ class WeatherSettings(BaseModel):
     )
     hedge_wx_hourly: bool = Field(default=True, description="Rule 4: hourly temperatures.")
     hedge_wx_daily: bool = Field(default=False, description="Rule 4: daily highs and lows.")
+    hedge_singles: bool = Field(
+        default=False, description="Rule 4 singles (one market, one side). Off: pairs only.",
+    )
+    hedge_buy_deeper: bool = Field(
+        default=True, description="Rule 4: keep buying at the next prices up while every extra "
+        "contract still passes the same rules (like sliding the amount up in the app).",
+    )
+    hedge_dollars: float = Field(
+        default=0.0, ge=0, description="Hedge: most dollars per bet (all legs, fees included). "
+        "0 = size by SURE_CONTRACTS (or HEDGE_LIVE_CONTRACTS live) instead.",
+    )
     hedge_single_on_our_side: bool = Field(
         default=True, description="Hourly singles: only when the reading right now already "
         "wins (never bet on it crossing the line).",

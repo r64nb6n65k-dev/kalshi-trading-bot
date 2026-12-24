@@ -11,8 +11,9 @@ from typing import Any
 
 import pytest
 
-from kalshi_bot.exchange.models import Market
+from kalshi_bot.exchange.models import Market, Side
 from kalshi_bot.weather import hedge
+from kalshi_bot.weather.fees import fee_cents
 from tests.unit.test_analyst import NOW, Resp, _eng
 
 CLOSE = (NOW + timedelta(hours=3)).isoformat()
@@ -266,6 +267,7 @@ def test_hourly_temp_odds_from_live_reading(tmp_path: Path, monkeypatch: pytest.
                "markets": ms}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from(ms))
     eng.ws.hedge_insured = True
+    eng.ws.hedge_singles = True  # singles are off by default now
 
     async def hourly_index(s: str, now: Any) -> tuple[float, float]:
         return (71.0, 3.0)
@@ -323,6 +325,7 @@ def test_coin_trade_logs_its_math(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
                "markets": [lo, hi]}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from([lo, hi], size=50))
     eng.ws.hedge_insured = True
+    eng.ws.hedge_singles = True  # singles are off by default now
     eng.ws.hedge_crypto_odds, eng.ws.hedge_swing = True, False  # old rule-4 crypto path
     calls: list[int] = []
 
@@ -398,6 +401,7 @@ def _btc_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_step: float
                "markets": lad}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from(lad, size=50))
     eng.ws.hedge_insured = True
+    eng.ws.hedge_singles = True  # singles are off by default now
     eng.ws.hedge_swing = True
     eng.price = 100_000.0
 
@@ -547,11 +551,16 @@ def test_forecast_change_capped_at_one_degree(tmp_path: Path, monkeypatch: pytes
 # -- live trading (real orders) ------------------------------------------------------------
 def _live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fills: dict[str, int] | None = None,
           start: dict[str, int] | None = None) -> Any:  # fmt: skip
-    from kalshi_bot.exchange.models import Order, Position
-
     events = [{"event_ticker": "E", "category": "Climate and Weather", "mutually_exclusive": True,
                "markets": WX}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from(WX, size=30))
+    return _go_live(eng, fills, start)
+
+
+def _go_live(eng: Any, fills: dict[str, int] | None = None,
+             start: dict[str, int] | None = None) -> Any:  # fmt: skip
+    from kalshi_bot.exchange.models import Order, Position
+
     eng.mode = "live"
     eng.ws.hedge_live, eng.ws.hedge_live_contracts = True, 5
     eng.ws.hedge_live_daily_loss_cents, eng.ws.hedge_live_max_open_cents = 2_500, 5_000
@@ -689,6 +698,7 @@ def _chicago(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, now_t: float, tren
                "markets": [m, far]}]  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, events, _books_from([m, far], size=50))
     eng.ws.hedge_insured = True
+    eng.ws.hedge_singles = True  # singles are off by default now
 
     async def hourly_index(s: str, now: Any) -> tuple[float, float]:
         return (now_t, 3.0)
@@ -750,3 +760,102 @@ def test_why_shows_on_dashboard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     d = _ai_data(eng)["hedge"]
     assert [r["city"] for r in d["why"]] == ["Chicago"] and "passed" in d["why"][0]["note"]
     assert d["bets"]  # the bet itself still shows
+
+
+# -- pairs only by default + buying up the prices -------------------------------------------
+def _ins_pair(p_hole: float = 0.05) -> Any:
+    return hedge.Idea("4", "E", "C", [hedge.Leg("A", Side.YES, 59, label="YES 83° or above"),
+                                      hedge.Leg("B", Side.NO, 1, label="NO 82° or above")],
+                      100, "insured pair", p_hole=p_hole)  # fmt: skip
+
+
+LADDERS = [[(59, 10), (62, 20), (70, 50), (80, 50)], [(1, 500)]]
+
+
+def test_buy_deeper_stops_at_the_first_price_that_breaks_the_rules() -> None:
+    idea = _ins_pair()
+    # 59, 62 and 70c all still pass; at 80c the loss would be over 3x the win.
+    assert hedge.buy_deeper(idea, LADDERS, Ws()) == 80
+    idea = _ins_pair()
+    n = hedge.buy_deeper(idea, LADDERS, Ws(), max_n=50)
+    assert n == 50 and idea.legs[0].fills == [(59, 10), (62, 20), (70, 20)]
+    assert idea.legs[0].limit == 70 and idea.legs[0].price == 65  # average paid
+    assert idea.legs[1].fills == [(1, 50)] and idea.legs[1].limit == 1
+    exact = (590 + fee_cents(59, 10) + 1240 + fee_cents(62, 20) + 1400 + fee_cents(70, 20)
+             + 50 + fee_cents(1, 50))  # fmt: skip
+    assert idea.cost(50, 0.07) == exact
+
+
+def test_buy_deeper_dollar_cap_never_overspends() -> None:
+    idea = _ins_pair()
+    n = hedge.buy_deeper(idea, LADDERS, Ws(), max_cents=2_000)
+    assert n == 31 and idea.cost(n, 0.07) <= 2_000
+    for cap in (100, 777, 1_234, 5_000):
+        idea = _ins_pair()
+        n = hedge.buy_deeper(idea, LADDERS, Ws(), max_cents=cap)
+        assert idea.cost(n, 0.07) <= cap and n > 0
+
+
+def test_buy_deeper_nothing_when_top_price_already_fails() -> None:
+    assert hedge.buy_deeper(_ins_pair(), [[(80, 50)], [(1, 50)]], Ws()) == 0
+    assert hedge.buy_deeper(_ins_pair(), [[], [(1, 50)]], Ws()) == 0
+    assert hedge.buy_deeper(_ins_pair(p_hole=0.6), LADDERS, Ws()) == 0  # expected loss
+
+
+def test_ask_levels_from_book() -> None:
+    book = {"yes": [[68, 50]], "no": [[30, 5], [29, 10], [25, 100]]}
+    assert hedge.ask_levels(book, Side.YES) == [(70, 5), (71, 10), (75, 100)]
+    assert hedge.ask_levels(book, Side.NO) == [(32, 50)]
+    assert hedge.ask_levels(None, Side.YES) == []
+
+
+def test_singles_off_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    assert WeatherSettings().hedge_singles is False and WeatherSettings().hedge_buy_deeper is True
+    assert WeatherSettings().hedge_dollars == 0
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.2, 45.9, 46.1, 46.0, 46.0], 42, 70)
+    eng.ws.hedge_singles = False
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    singles = [r for r in eng.datalog.rows("hedge") if len(json.loads(r.get("legs") or "[]")) == 1]
+    assert singles == []
+    assert "singles off" in next(iter(eng.datalog.rows("hedge_look")))["note"]
+
+
+DEEP = {"yes": [[68, 50]], "no": [[30, 5], [29, 10], [25, 100]]}  # YES: 5 @70, 10 @71, 100 @75
+
+
+def test_buys_up_the_prices_on_paper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.2, 45.9, 46.1, 46.0, 46.0], 42, 70)
+    t = "KXTEMPCHIHS-X-T41.99"
+    eng.client.get_orderbook = _books_async({t: DEEP}, eng)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = next(r for r in eng.datalog.rows("hedge") if t in r["legs"])
+    leg = json.loads(pos["legs"])[0]
+    # 5 at 70c + 10 at 71c; at 75c the loss would be more than 3x the win: stops at 15.
+    assert pos["n"] == 15 and pos["wanted"] == 50 and leg["fills"] == [[70, 5], [71, 10]]
+    assert pos["cost_cents"] == 350 + fee_cents(70, 5) + 710 + fee_cents(71, 10)
+    b = hedge.bets([dict(r) for r in eng.datalog.rows("hedge")])[0]
+    assert "avg (70-71¢)" in b["legs"][0] and b["wanted"] == 50
+
+
+def test_dollar_cap_from_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.2, 45.9, 46.1, 46.0, 46.0], 42, 70)
+    t = "KXTEMPCHIHS-X-T41.99"
+    eng.client.get_orderbook = _books_async({t: DEEP}, eng)
+    eng.ws.hedge_dollars = 5.0
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = next(r for r in eng.datalog.rows("hedge") if t in r["legs"])
+    assert pos["cost_cents"] <= 500 and pos["n"] == 6 and pos["wanted"] == "$5.00"
+
+
+def test_live_order_limit_is_the_highest_price_taken(tmp_path: Path,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.2, 45.9, 46.1, 46.0, 46.0], 42, 70)
+    t = "KXTEMPCHIHS-X-T41.99"
+    eng.client.get_orderbook = _books_async({t: DEEP}, eng)
+    _go_live(eng)
+    eng.ws.hedge_live_contracts = 50
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    buys = [o for o in eng.orders if o[0] == "buy" and o[1] == t]
+    assert buys == [("buy", t, "yes", 15, 71, 15)]  # one order: 15 contracts, limit 71c, never 75c

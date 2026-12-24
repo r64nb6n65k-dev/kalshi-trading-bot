@@ -56,7 +56,7 @@ from kalshi_bot.exchange.models import (Action, Market, OrderRequest, OrderType,
                                          TimeInForce)  # fmt: skip
 from kalshi_bot.weather import analyst
 from kalshi_bot.weather.fees import fee_cents
-from kalshi_bot.weather.fifteen import book_quotes
+from kalshi_bot.weather.fifteen import _book_levels, book_quotes
 from kalshi_bot.weather.sure import guess_category, parse_ts
 
 logger = logging.getLogger(__name__)
@@ -73,6 +73,8 @@ class Leg:
     price: int  # cents a contract (ask)
     size: int = 0  # contracts available at that price (0 = unknown)
     label: str = ""
+    fills: list[tuple[int, int]] = field(default_factory=list)  # (price, contracts) bought deeper
+    limit: int = 0  # highest price taken (the live order's limit); 0 = price
 
 
 @dataclass(slots=True)
@@ -87,7 +89,13 @@ class Idea:
     extra: dict[str, Any] = field(default_factory=dict)
 
     def cost(self, n: int, rate: float) -> int:
-        return sum(lg.price * n + fee_cents(lg.price, n, rate) for lg in self.legs)
+        total = 0
+        for lg in self.legs:
+            if lg.fills and sum(q for _, q in lg.fills) == n:  # bought at several prices
+                total += sum(p * q + fee_cents(p, q, rate) for p, q in lg.fills)
+            else:
+                total += lg.price * n + fee_cents(lg.price, n, rate)
+        return total
 
     def locked(self, n: int, rate: float) -> int:
         """Guaranteed profit (cents) for ``n`` of each leg (rules 1-2)."""
@@ -270,7 +278,8 @@ def yes_now(m: Market, v: float) -> bool | None:
 
 def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws: Any,
                source: str = "", reading: float | None = None, pairs: bool = True,
-               on_our_side: bool = False, log: list[dict[str, Any]] | None = None) -> list[Idea]:  # fmt: skip
+               on_our_side: bool = False, log: list[dict[str, Any]] | None = None,
+               singles: bool = True) -> list[Idea]:  # fmt: skip
     """Rule 4: bets that win most of the time, from our own odds for each market.
 
     * one side of one market (e.g. NO on a bracket: loses only if it lands inside it)
@@ -307,7 +316,7 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
                                            for lg in idea.legs),
                         "fail": fail, "ev": round(ev_c, 2), "p_lose": round(p_lose, 3)})  # fmt: skip
 
-    for m in ms:
+    for m in ms if singles else []:
         p = probs.get(m.ticker)
         if p is None:
             continue
@@ -422,6 +431,80 @@ def swing_check(idea: Idea, n: int, rate: float, ws: Any) -> bool:
 
 
 # -- the scanner ----------------------------------------------------------------------
+def ask_levels(book: dict[str, Any] | None, side: Side) -> list[tuple[int, int]]:
+    """Every price you can buy ``side`` at right now, cheapest first: (price, contracts)."""
+    if not book:
+        return []
+    other = _book_levels(book, "no" if side is Side.YES else "yes")
+    return sorted((100 - p, q) for p, q in other)
+
+
+def buy_deeper(idea: Idea, ladders: list[list[tuple[int, int]]], ws: Any, max_n: int = 0,
+               max_cents: int = 0) -> int:  # fmt: skip
+    """Rule 4: how many to buy when every extra contract must still pass the rules.
+
+    Walks up each leg's prices together (like sliding the amount up in the app). A
+    contract is only added while, at the prices it would cost, it still: wins after
+    fees, loses at most hedge_max_loss_x x the win, expects >= hedge_min_ev_cents, and
+    the market isn't more than hedge_max_market_against sure we lose. Stops there, at
+    ``max_n`` contracts or at ``max_cents`` spent (0 = no cap). Fills each leg's
+    ``fills``/``limit``/``price`` (average) and returns the contracts bought."""
+    rate, p = ws.fee_rate, idea.p_hole or 0.0
+    if not ladders or any(not lad for lad in ladders):
+        return 0
+    pos, left = [0] * len(ladders), [lad[0][1] for lad in ladders]
+    fills: list[list[tuple[int, int]]] = [[] for _ in ladders]
+    n = 0
+    spent = 0.0
+    while all(pos[i] < len(ladders[i]) for i in range(len(ladders))):
+        prices = [ladders[i][pos[i]][0] for i in range(len(ladders))]
+        c = sum(pr + rate * pr * (100 - pr) / 100 for pr in prices)  # one more contract, with fees
+        win = idea.payout_min - c
+        if (win <= 0 or c > ws.hedge_max_loss_x * win
+                or (1 - p) * win - p * c < ws.hedge_min_ev_cents
+                or 1 - sum(prices) / 100 > ws.hedge_max_market_against):
+            break
+        take = min(left)
+        if max_n:
+            take = min(take, max_n - n)
+        if max_cents:
+            take = min(take, int((max_cents - spent) // c))
+        if take <= 0:
+            break
+        n += take
+        spent += c * take
+        for i, pr in enumerate(prices):
+            f = fills[i]
+            if f and f[-1][0] == pr:
+                f[-1] = (pr, f[-1][1] + take)
+            else:
+                f.append((pr, take))
+            left[i] -= take
+            if left[i] <= 0:
+                pos[i] += 1
+                if pos[i] < len(ladders[i]):
+                    left[i] = ladders[i][pos[i]][1]
+    if n < 1:
+        return 0
+    for lg, f in zip(idea.legs, fills, strict=True):
+        lg.fills, lg.limit = f, max(pr for pr, _ in f)
+        lg.price = round(sum(pr * q for pr, q in f) / n)
+    while max_cents and n > 0 and idea.cost(n, rate) > max_cents:  # fee rounding: trim to fit
+        for lg in idea.legs:
+            pr, q = lg.fills[-1]
+            lg.fills[-1:] = [(pr, q - 1)] if q > 1 else []
+            lg.limit = max(x for x, _ in lg.fills) if lg.fills else 0
+        n -= 1
+    for lg in idea.legs:
+        if n and lg.fills:
+            lg.price = round(sum(pr * q for pr, q in lg.fills) / n)
+    return n
+
+
+def _fills(lg: Leg) -> dict[str, Any]:
+    return {"fills": lg.fills} if len(lg.fills) > 1 else {}
+
+
 class HedgeScanner:
     def __init__(self, engine: Any) -> None:
         self.e = engine
@@ -530,9 +613,10 @@ class HedgeScanner:
                 pairs_ok = not hourly or self._pairs_ok(series, now)
                 found = odds_ideas(et, cat, ms, probs, ws, source, reading=self.readings.get(et),
                                    pairs=pairs_ok, on_our_side=hourly and ws.hedge_single_on_our_side,
-                                   log=log)  # fmt: skip
+                                   log=log, singles=ws.hedge_singles)  # fmt: skip
                 if hourly:
                     head = self.why.get(et, source) + ("" if pairs_ok else " · pairs off (night or LA)")
+                    head += "" if ws.hedge_singles else " · singles off"
                     self._look(et, series, now, head, log, len(found))
                 if info:  # log the coin math on every crypto bet so it can be checked later
                     closes = {m.ticker: parse_ts(m.close_time) for m in ms}
@@ -738,18 +822,32 @@ class HedgeScanner:
         """Re-check every leg on the live book, size it, paper-buy it, log it."""
         ws = self.e.ws
         sizes: list[int] = []
+        ladders: list[list[tuple[int, int]]] = []
         for lg in idea.legs:
             try:
-                q = book_quotes(await self.e.client.get_orderbook(lg.ticker), lg.side)
+                book = await self.e.client.get_orderbook(lg.ticker)
             except Exception:  # noqa: BLE001
-                q = None
+                book = None
+            q = book_quotes(book, lg.side)
             if not q or not q[0]:
                 return self._seen(idea, now, 0, "gone (nobody selling one leg)")
             lg.price, lg.size = int(q[0]), int(q[1])
             sizes.append(lg.size)
+            ladders.append(ask_levels(book, lg.side))
         live = self.live
         size = (ws.hedge_live_contracts or ws.sure_contracts) if live else ws.sure_contracts
-        n = min([size, *sizes])
+        cap = round(ws.hedge_dollars * 100)
+        top = [lg.price for lg in idea.legs]
+        if idea.rule == "4" and ws.hedge_buy_deeper:
+            n = buy_deeper(idea, ladders, ws, 0 if cap else size, cap)
+            if n < 1:
+                return self._seen(idea, now, 0, "gone (live book worse)")
+        else:
+            n = min([size, *sizes]) if not cap else min(sizes)
+            while cap and n > 0 and idea.cost(n, ws.fee_rate) > cap:
+                n -= 1
+        idea.extra["wanted"] = f"${cap / 100:.2f}" if cap else size
+        idea.extra["top"] = top
         if n < 1:
             return self._seen(idea, now, 0, "too small")
         if live:
@@ -785,12 +883,14 @@ class HedgeScanner:
         row = {"id": pid, "kind": "open", "rule": idea.rule, "event": idea.event,
                "mode": "live" if live else "paper",
                "close": idea.extra.get("close"),
-               "category": idea.category, "n": n, "note": idea.note, "profit_note": profit_note,
+               "category": idea.category, "n": n, "wanted": idea.extra.get("wanted"),
+               "note": idea.note, "profit_note": profit_note,
                "cost_cents": idea.cost(n, ws.fee_rate), "payout_min": idea.payout_min * n,
                "p_hole": idea.p_hole, **self._math(idea),
                "swing": json.dumps({k: idea.extra[k] for k in ("structure", "lo", "hi", "pay_in", "pay_out")})
                if idea.rule == "5" else None, "legs": json.dumps([{"ticker": lg.ticker, "side": lg.side.value,
-                                                            "price": lg.price, "label": lg.label}
+                                                            "price": lg.price, "label": lg.label,
+                                                            **_fills(lg)}
                                                            for lg in idea.legs])}  # fmt: skip
         self.e.datalog.write("hedge", **row)
         self.open[pid] = row
@@ -897,7 +997,8 @@ class HedgeScanner:
         fills: list[tuple[Leg, int, int]] = []
         want = n
         for lg in idea.legs:
-            filled, got = await self._order(lg.ticker, lg.side, Action.BUY, want, lg.price)
+            limit = lg.limit or lg.price  # highest price it was checked at, never above
+            filled, got = await self._order(lg.ticker, lg.side, Action.BUY, want, limit)
             fills.append((lg, filled, got))
             if not filled:
                 break  # a leg missed: don't buy the rest (what we have is unwound below)
@@ -944,7 +1045,7 @@ class HedgeScanner:
                 self.e.datalog.write("order_error", ticker=lg.ticker,
                                      reason=f"unwind sold only {sold} of {extra}")  # fmt: skip
         for lg, _, got in fills:
-            lg.price = got  # record what we really paid
+            lg.price, lg.fills = got, []  # record what we really paid
         return keep
 
     def _seen(self, idea: Idea, now: datetime, n: int, outcome: str) -> bool:
@@ -1106,7 +1207,9 @@ def bets(rows: list[dict[str, Any]], today: str = "") -> list[dict[str, Any]]:
                     "mode": r.get("mode") or "paper",
                     "shape": "pair" if len(legs) == 2 else "single", "n": r.get("n"),
                     "cost_cents": r.get("cost_cents"), "why": r.get("note"),
+                    "wanted": r.get("wanted"),
                     "legs": [f"{lg['side'].upper()} {lg.get('label', '').split(' ', 1)[-1]} @{lg['price']}¢"
+                             + (f" avg ({lg['fills'][0][0]}-{lg['fills'][-1][0]}¢)" if lg.get("fills") else "")
                              for lg in legs],
                     "pnl": end.get("pnl") if end else None,
                     "how": (end.get("kind") if end else None), "end_t": end.get("t") if end else None,
