@@ -720,3 +720,33 @@ def test_no_trend_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     eng = _chicago(tmp_path, monkeypatch, 46.0, [46.0], 42, 22)  # one reading: can't tell direction
     asyncio.run(eng.hedge.cycle(NoHttp()))
     assert list(eng.datalog.rows("hedge")) == [] and eng.hedge.status["odds_events"] == 0
+
+
+# -- "why no bet" log ------------------------------------------------------------------------
+def test_why_no_bet_logged_for_cold_front(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [55.0, 52.75, 50.5, 48.25, 46.0], 42, 22)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    looks = list(eng.datalog.rows("hedge_look"))
+    assert len(looks) == 1 and looks[0]["city"] == "Chicago"
+    note = looks[0]["note"]
+    assert "moving -4.5F/hr" in note and "checked" in note and "closest:" in note
+    asyncio.run(eng.hedge.cycle(NoHttp()))  # same picture a moment later: not logged again
+    assert len(list(eng.datalog.rows("hedge_look"))) == 1
+
+
+def test_why_no_bet_logged_when_no_trend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.0], 42, 22)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    note = list(eng.datalog.rows("hedge_look"))[0]["note"]
+    assert note.startswith("skipped:") and "trend" in note
+
+
+def test_why_shows_on_dashboard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather.dashboard import _ai_data
+
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.2, 45.9, 46.1, 46.0, 46.0], 42, 70)
+    eng.ws.hedge = True
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    d = _ai_data(eng)["hedge"]
+    assert [r["city"] for r in d["why"]] == ["Chicago"] and "passed" in d["why"][0]["note"]
+    assert d["bets"]  # the bet itself still shows

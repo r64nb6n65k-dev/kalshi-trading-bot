@@ -270,7 +270,7 @@ def yes_now(m: Market, v: float) -> bool | None:
 
 def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws: Any,
                source: str = "", reading: float | None = None, pairs: bool = True,
-               on_our_side: bool = False) -> list[Idea]:  # fmt: skip
+               on_our_side: bool = False, log: list[dict[str, Any]] | None = None) -> list[Idea]:  # fmt: skip
     """Rule 4: bets that win most of the time, from our own odds for each market.
 
     * one side of one market (e.g. NO on a bracket: loses only if it lands inside it)
@@ -290,10 +290,22 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
         idea.extra = {"win": round(win, 2), "loss": round(loss, 2), "ev": round(ev_c, 2),
                       "implied_hole": round(1 - sum(lg.price for lg in idea.legs) / 100, 3)}  # fmt: skip
         if idea.extra["implied_hole"] > ws.hedge_max_market_against:
-            return  # the market is very sure we lose: it usually knows something we don't
-        if (win > 0 and p_lose <= ws.hedge_max_hole and loss <= ws.hedge_max_loss_x * win
-                and ev_c >= ws.hedge_min_ev_cents):  # fmt: skip
+            fail = f"market {idea.extra['implied_hole']:.0%} sure we lose"
+        elif win <= 0:
+            fail = "can't win after fees"
+        elif loss > ws.hedge_max_loss_x * win:
+            fail = f"price too high (loss {loss / max(win, 0.01):.1f}x the win)"
+        elif p_lose > ws.hedge_max_hole:
+            fail = f"too likely to lose ({p_lose:.0%})"
+        elif ev_c < ws.hedge_min_ev_cents:
+            fail = f"edge too small ({ev_c:.1f}c)"
+        else:
+            fail = ""
             out.append(idea)
+        if log is not None:
+            log.append({"what": " + ".join(f"{lg.side.value.upper()} {lg.label.split(' ', 1)[-1]} @{lg.price}c"
+                                           for lg in idea.legs),
+                        "fail": fail, "ev": round(ev_c, 2), "p_lose": round(p_lose, 3)})  # fmt: skip
 
     for m in ms:
         p = probs.get(m.ticker)
@@ -304,6 +316,8 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
         if on_our_side:  # singles: only when the reading right now already wins
             now_yes = yes_now(m, reading) if reading is not None else None
             if now_yes is None:
+                if log is not None:
+                    log.append({"what": f"single on {name}", "fail": "no live reading yet", "ev": None})
                 continue
             y, n = (y, 0) if now_yes else (0, n)
         if y:
@@ -418,6 +432,8 @@ class HedgeScanner:
         self._rebuilt = False
         self.readings: dict[str, float] = {}  # hourly event -> live reading used for its odds
         self.ex_idx: dict[str, int | None] = {}  # ticker -> exchange_index (for real orders)
+        self.why: dict[str, str] = {}  # hourly event -> what the odds saw / why it was skipped
+        self.look_at: dict[str, tuple[str, datetime]] = {}  # event -> (last logged line, when)
         self._live_ids: set[str] = set()
 
     def _rebuild(self) -> None:
@@ -498,17 +514,26 @@ class HedgeScanner:
                     probs = coin_probs(ms, price, sigma, now, ws.hedge_vol_mult)
                     source = f"{coin} ${price:,.2f}"
             else:
+                self.why.pop(et, None)
                 try:
                     probs, source = await self._weather_probs(ev, et, ms, now)
                 except Exception as exc:  # noqa: BLE001
                     logger.info("hedge: weather odds for %s failed: %s", et, exc)
+                    self.why[et] = f"skipped: weather data failed ({exc})"[:160]
+            series = str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]).upper()
+            hourly = series.startswith("KXTEMP")
+            if hourly and not probs and et in self.why:
+                self._look(et, series, now, self.why[et], [], 0)
             if probs:
                 n_odds += 1
-                series = str(ev.get("series_ticker") or ms[0].series_ticker or et.split("-")[0]).upper()
-                hourly = series.startswith("KXTEMP")
+                log: list[dict[str, Any]] = []
+                pairs_ok = not hourly or self._pairs_ok(series, now)
                 found = odds_ideas(et, cat, ms, probs, ws, source, reading=self.readings.get(et),
-                                   pairs=not hourly or self._pairs_ok(series, now),
-                                   on_our_side=hourly and ws.hedge_single_on_our_side)  # fmt: skip
+                                   pairs=pairs_ok, on_our_side=hourly and ws.hedge_single_on_our_side,
+                                   log=log)  # fmt: skip
+                if hourly:
+                    head = self.why.get(et, source) + ("" if pairs_ok else " · pairs off (night or LA)")
+                    self._look(et, series, now, head, log, len(found))
                 if info:  # log the coin math on every crypto bet so it can be checked later
                     closes = {m.ticker: parse_ts(m.close_time) for m in ms}
                     for idea in found:
@@ -537,6 +562,34 @@ class HedgeScanner:
             checks += 1
             if await self._try(idea, now):
                 done.add(key)
+
+    def _look(self, et: str, series: str, now: datetime, head: str, log: list[dict[str, Any]],
+              passed: int) -> None:  # fmt: skip
+        """One plain-English line: what the bot saw for this hourly market and why it did
+        or didn't bet. Written when it changes, or every 10 minutes."""
+        if passed:
+            result = f"{passed} bet(s) passed -> checking the live order book"
+        elif not log:
+            result = "no bet" if not head.startswith("skipped") else ""
+        else:
+            fails: dict[str, int] = {}
+            for x in log:
+                key = x["fail"].split(" (")[0] if x["fail"] else "passed"
+                fails[key] = fails.get(key, 0) + 1
+            scored = [x for x in log if x.get("ev") is not None]
+            best = max(scored, key=lambda x: x["ev"]) if scored else None
+            result = f"checked {len(log)}: " + ", ".join(f"{v} {k}" for k, v in
+                                                       sorted(fails.items(), key=lambda kv: -kv[1]))  # fmt: skip
+            if best:
+                result += f" · closest: {best['what']}, edge {best['ev']:+.1f}c ({best['fail']})"
+        line = f"{head} -> {result}" if result else head
+        last = self.look_at.get(et)
+        key = line.split(" · closest")[0]
+        if last and last[0] == key and (now - last[1]).total_seconds() < 600:
+            return
+        self.look_at[et] = (key, now)
+        self.e.datalog.write("hedge_look", event=et, city=CITY.get(series, series), note=line[:600],
+                             passed=passed, checked=len(log))  # fmt: skip
 
     def _pairs_ok(self, series: str, now: datetime) -> bool:
         """Hourly pairs: daytime only (Central time) and not in skipped cities."""
@@ -570,9 +623,11 @@ class HedgeScanner:
         if series in HOURLY:
             target = hourly_target(ms[0])
             if target is None:
+                self.why[et] = "skipped: couldn't tell the reading time"
                 return {}, ""
             lead_h = (target - now).total_seconds() / 3600
             if lead_h <= 0:
+                self.why[et] = "skipped: reading time has passed"
                 return {}, ""
             grid = await e.nws_grid(HOURLY[series])
             mu = sigma = None
@@ -593,6 +648,8 @@ class HedgeScanner:
                     temps = [idx[0]]
                 slope = sum(slopes) / len(slopes) if slopes else None
                 if temps and slope is None and e.ws.hedge_wx_need_trend:
+                    self.why[et] = (f"skipped: now {sum(temps) / len(temps):.1f}F but not enough "
+                                    "recent readings to see the trend")  # fmt: skip
                     return {}, ""  # can't see which way it's heading: don't bet
                 if temps:
                     now_t = sum(temps) / len(temps)
@@ -622,8 +679,10 @@ class HedgeScanner:
                 sigma = hourly_sigma(lead_h)
                 src = f"NWS says {mu:.0f}F at that hour" if mu is not None else ""
             if mu is None or sigma is None:
+                self.why[et] = "skipped: no live reading and no forecast"
                 return {}, ""
             probs = {m.ticker: p for m in ms if (p := threshold_prob(m, mu, sigma)) is not None}
+            self.why[et] = src + ("" if lead_h <= 2 else f" (reading {lead_h:.1f} h away)")
             return probs, src
         if not e.ws.hedge_wx_daily:
             return {}, ""

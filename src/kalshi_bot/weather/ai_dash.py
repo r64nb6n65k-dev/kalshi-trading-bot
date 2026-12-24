@@ -90,9 +90,11 @@ a{color:var(--link)}.empty{color:var(--dim)}
 <div class=sub id=status>Loading…</div><div id=warn></div>
 <div id=hsec><h2>🌡️ Hourly temperature bets (paper, no AI)</h2><div class=sub>NYC, Chicago, Miami
 and LA hourly temperatures. <b>Single bets</b> only when the reading right now is already on our side
-of the line. <b>Hedged pairs</b> 6 am–8 pm Central, not LA. The forecast's next-hour change is capped
-at 1°. Paper only.</div>
-<div class=g id=htiles></div><div id=hwarn></div><h2>Bets</h2><div id=hpos></div></div>
+of the line. <b>Hedged pairs</b> 6 am–8 pm Central, not LA. Odds follow the actual temperature trend
+from the last 2½ hours of station readings. Paper unless switched to live.</div>
+<div class=g id=htiles></div><div id=hwarn></div>
+<h2>Why no bet (latest check, each city)</h2><div id=hwhy></div>
+<h2>Bets</h2><div id=hpos></div></div>
 <div id=wxsec><h2>🌦️ Weather Claude (paper)</h2><div class=sub>Claude looks at every Kalshi
 weather market (highs, lows, hourly, rain, snow, all of it) with the weather service forecast,
 station readings and web search, and makes every trading decision itself. Paper only.</div>
@@ -144,11 +146,12 @@ tile('Won – Lost',`${hb.wins||0} – ${(hb.settled||0)-(hb.wins||0)}`)+tile('W
 sw('single','Single bets')+sw('pair','Hedged pairs')+
 tile('Open now',hb.open||0)+tile('Money in open bets',`$${((hb.invested_open_cents||0)/100).toFixed(2)}`);
 $('hwarn').innerHTML=(h.live?`<div class=warn>🔴 LIVE: real orders, ${h.live_size} contracts a bet. Lost today $${((h.live_lost_today||0)/100).toFixed(2)}${h.live_limit?` of the $${(h.live_limit/100).toFixed(2)} daily limit`:' (no daily limit)'} · $${((h.live_open||0)/100).toFixed(2)} in open live bets${h.live_max_open?` (cap $${(h.live_max_open/100).toFixed(2)})`:''}.</div>`:'')+(hs.error?`<div class=warn>⚠️ ${esc(hs.error)}</div>`:'');
+$('hwhy').innerHTML=(h.why||[]).map(r=>`<div class=call>${ct(r.t)} · <b>${esc(r.city)}</b> · ${esc(r.event)}<div class=why>${esc(r.note)}</div></div>`).join('')||'<div class=empty>No checks logged yet.</div>';
 $('hpos').innerHTML=(h.bets||[]).map(b=>`<div class=call>${ct(b.t)} · ${b.mode==='live'?'<span class=tag style="background:#b91c1c;color:#fff">LIVE</span> ':''}<b>${esc(b.city)}</b> · ${b.shape==='pair'?'hedged pair':'single'} · ×${b.n} · cost $${((b.cost_cents||0)/100).toFixed(2)} → `+
 (b.pnl==null?'<b>open</b>':`<b>${b.how==='close'?'sold early':'settled'}</b> <span class="${b.pnl>0?'pos':'neg'}">${money(b.pnl)}</span>`)+
 `<div class=why>${b.legs.map(esc).join(' + ')}${b.why?' · '+esc((b.why.match(/\\(([^)]*)\\)\\s*$/)||[])[1]||''):''}</div></div>`).join('')||'<div class=empty>No bets yet.</div>';}
 const w=d.wx||{},wb=w.board||{},ws_=w.status||{};
-$('wxsec').style.display=w.on?'':'none';if(h.on&&!w.on)$('h1').textContent='🛡️ Hedge scanner';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
+$('wxsec').style.display=w.on?'':'none';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
 if(w.on){$('h1').textContent=(d.ai_on||(d.chart||{}).on||h.on)?'🎯 Paper tests':'🌦️ Weather Claude';
 $('status').textContent=`Weather Claude spent today $${((w.spent||0)/100).toFixed(2)} of $${((w.budget||0)/100).toFixed(2)}`+
 (ws_.events!=null?` · ${ws_.events} weather events open`:'')+(ws_.due!=null?` · ${ws_.due} waiting for a look`:'')+(ws_.checked_at?` · checked ${ct(ws_.checked_at)}`:'');
