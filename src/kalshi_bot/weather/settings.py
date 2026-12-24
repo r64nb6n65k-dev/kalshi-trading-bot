@@ -230,6 +230,17 @@ class WeatherSettings(BaseModel):
         default=True, description="Hourly singles: only when the reading right now already "
         "wins (never bet on it crossing the line).",
     )
+    hedge_trend_minutes: float = Field(
+        default=150.0, gt=0, description="Hourly: how far back to look at station readings for "
+        "the trend (minutes).",
+    )
+    hedge_trend_max_per_hour: float = Field(
+        default=10.0, gt=0, description="Hourly: biggest trend (F per hour) the odds may use."
+    )
+    hedge_wx_need_trend: bool = Field(
+        default=True, description="Hourly: no bet when the recent readings can't show which "
+        "way the temperature is heading.",
+    )
     hedge_wx_max_change: float = Field(
         default=1.0, ge=0, description="Hourly: most forecast change (F) to the reading hour "
         "the odds may assume.",

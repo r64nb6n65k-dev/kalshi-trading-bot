@@ -275,6 +275,7 @@ def test_hourly_temp_odds_from_live_reading(tmp_path: Path, monkeypatch: pytest.
 
     eng.hourly_index = hourly_index
     eng.nws_grid = nws_grid
+    eng.obs_icao = _readings([71.0, 71.0, 71.0])  # steady
     probs, src = asyncio.run(eng.hedge._weather_probs(events[0], f"{series}-X",
                                                       [M(x) for x in ms], NOW))  # fmt: skip
     t = {k.rsplit("-", 1)[1]: v for k, v in probs.items()}
@@ -535,6 +536,8 @@ def test_forecast_change_capped_at_one_degree(tmp_path: Path, monkeypatch: pytes
         return Grid()
 
     eng.hourly_index, eng.nws_grid = hourly_index, nws_grid
+    eng.ws.hedge_wx_need_trend = False  # no readings: the old capped-forecast path
+    eng.obs_icao = _readings([])
     _, src = asyncio.run(eng.hedge._weather_probs({"series_ticker": series}, f"{series}-X", [M(m)], NOW))
     assert "~53.0F" in src  # 52 now + at most 1F, not +3 (half of 6)
     assert eng.hedge.readings[f"{series}-X"] == 52.0
@@ -647,3 +650,73 @@ def test_no_money_limits_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     asyncio.run(eng.hedge.cycle(NoHttp()))
     buys = [o for o in eng.orders if o[0] == "buy"]
     assert buys and all(o[3] == 20 for o in buys)  # SURE_CONTRACTS size, no cap
+
+
+
+# -- hourly trend from station readings ---------------------------------------------------
+def _readings(temps: list[float], every_min: int = 30) -> Any:
+    """Fake obs_icao: ``temps`` oldest first, one every ``every_min``, last one ~5 min ago."""
+    from kalshi_bot.weather.observations import ObsReading
+
+    n = len(temps)
+    rs = [ObsReading(NOW - timedelta(minutes=5 + every_min * (n - 1 - i)), "inst", t, t)
+          for i, t in enumerate(temps)]  # fmt: skip
+
+    async def obs_icao(icao: str, now: Any) -> list[Any]:
+        return rs
+
+    return obs_icao
+
+
+def test_trend_per_hour() -> None:
+    pts = [(NOW + timedelta(minutes=30 * i), 50 - 2.25 * i) for i in range(5)]  # -4.5F/hr
+    assert hedge.trend_per_hour(pts) == pytest.approx(-4.5)
+    assert hedge.trend_per_hour(pts[:1]) is None
+    assert hedge.trend_per_hour([(NOW, 50.0), (NOW + timedelta(minutes=20), 49.0)]) is None  # too short
+
+
+def _chicago(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, now_t: float, trend: list[float],
+             level: float, ya: int) -> Any:  # fmt: skip
+    series = "KXTEMPCHIHS"
+    close = (NOW + timedelta(minutes=55)).isoformat()
+    m = mk(f"{series}-X-T{level - 0.01}", "greater", level - 0.01, None, ya, ya - 2, ev=f"{series}-X",
+           label=f"{level:.0f}° or above")  # fmt: skip
+    m["close_time"] = close
+    far = mk(f"{series}-X-T{level + 19.99}", "greater", level + 19.99, None, 2, 1, ev=f"{series}-X",
+             label=f"{level + 20:.0f}° or above")  # fmt: skip
+    far["close_time"] = close  # real hourly events have several levels
+    events = [{"event_ticker": f"{series}-X", "series_ticker": series, "category": "Climate and Weather",
+               "markets": [m, far]}]  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, events, _books_from([m, far], size=50))
+    eng.ws.hedge_insured = True
+
+    async def hourly_index(s: str, now: Any) -> tuple[float, float]:
+        return (now_t, 3.0)
+
+    async def nws_grid(place: Any) -> None:
+        return None
+
+    eng.hourly_index, eng.nws_grid, eng.obs_icao = hourly_index, nws_grid, _readings(trend)
+    return eng
+
+
+def test_cold_front_no_bet_on_staying_above(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Tonight's Chicago 7pm: 46F now, falling ~4.5F/hr; YES "42 or above" at 22c. Old bot took it.
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [55.0, 52.75, 50.5, 48.25, 46.0], 42, 22)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert [r for r in eng.datalog.rows("hedge") if '"side": "yes"' in r["legs"] and "T41.99" in r["legs"]] == []
+    assert eng.hedge.readings["KXTEMPCHIHS-X"] == 46.0  # it did look
+
+
+def test_steady_temp_still_bets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Temperature has held at 46F: staying above 42 is a good bet at 70c.
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.2, 45.9, 46.1, 46.0, 46.0], 42, 70)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    pos = [r for r in eng.datalog.rows("hedge") if "T41.99" in r["legs"]]
+    assert pos and "moving" in pos[0]["note"] and '"side": "yes"' in pos[0]["legs"]
+
+
+def test_no_trend_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [46.0], 42, 22)  # one reading: can't tell direction
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert list(eng.datalog.rows("hedge")) == [] and eng.hedge.status["odds_events"] == 0
