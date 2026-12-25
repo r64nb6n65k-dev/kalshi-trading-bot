@@ -518,6 +518,8 @@ class HedgeScanner:
         self.why: dict[str, str] = {}  # hourly event -> what the odds saw / why it was skipped
         self.look_at: dict[str, tuple[str, datetime]] = {}  # event -> (last logged line, when)
         self._live_ids: set[str] = set()
+        # position id -> ticker -> [contracts sold early, cents received after fee]
+        self.sold: dict[str, dict[str, list[int]]] = {}
 
     def _rebuild(self) -> None:
         self._rebuilt = True
@@ -525,6 +527,10 @@ class HedgeScanner:
             pid = str(r.get("id"))
             if r.get("kind") == "open":
                 self.open[pid] = r
+            elif r.get("kind") == "sell":
+                got = self.sold.setdefault(pid, {}).setdefault(str(r.get("ticker")), [0, 0])
+                got[0] += int(r.get("n") or 0)
+                got[1] += int(r.get("payout") or 0)
             elif r.get("kind") in ("settle", "close"):
                 self.open.pop(pid, None)
                 if r.get("kind") == "close":
@@ -542,6 +548,10 @@ class HedgeScanner:
         if not self._rebuilt:
             self._rebuild()
         await self._settle()
+        try:
+            await self._sell_high()
+        except Exception:  # noqa: BLE001
+            logger.exception("hedge: selling at %sc failed", ws.hedge_sell_at)
         try:
             await self._manage(http, now)
         except Exception:  # noqa: BLE001
@@ -1165,11 +1175,56 @@ class HedgeScanner:
             self.closed.add((str(r.get("event")), "5"))
             logger.warning("HEDGE CLOSE %s -> %+dc (%s)", pid, pnl, why)
 
+    async def _sell_high(self) -> None:
+        """Any leg we hold that can be sold at hedge_sell_at (99c) or more: sell it now
+        rather than wait an hour for settlement and risk a late flip. The other legs
+        stay and settle as normal."""
+        ws = self.e.ws
+        if not ws.hedge_sell_at:
+            return
+        for pid, row in list(self.open.items()):
+            if row.get("rule") == "5" and row.get("swing"):
+                continue  # Bitcoin swing bets have their own exits
+            n = int(row.get("n") or 0)
+            for lg in json.loads(str(row.get("legs") or "[]")):
+                t, side = str(lg["ticker"]), Side(lg["side"])
+                got = self.sold.setdefault(pid, {}).setdefault(t, [0, 0])
+                left = n - got[0]
+                if left <= 0:
+                    continue
+                try:
+                    q = book_quotes(await self.e.client.get_orderbook(t), side)
+                except Exception:  # noqa: BLE001
+                    continue
+                bid, bid_n = (int(q[2]), int(q[3])) if q and q[2] else (0, 0)
+                if bid < ws.hedge_sell_at:
+                    continue
+                if row.get("mode") == "live":  # never below hedge_sell_at
+                    sold, price = await self._order(t, side, Action.SELL, left, ws.hedge_sell_at)
+                else:  # paper: only what's bid for at that price
+                    sold, price = min(left, bid_n), bid
+                if sold < 1:
+                    continue
+                net = sold * price - fee_cents(price, sold, ws.fee_rate)
+                got[0] += sold
+                got[1] += net
+                self.e.datalog.write("hedge", id=pid, kind="sell", mode=row.get("mode"),
+                                     rule=row.get("rule"), event=row.get("event"), ticker=t,
+                                     side=side.value, n=sold, price=price, payout=net,
+                                     note=f"sold {sold} {side.value.upper()} {lg.get('label', t)} "
+                                          f"at {price}c, not waiting to settle")  # fmt: skip
+                logger.warning("HEDGE SELL %s %s x%d @%dc", pid, t, sold, price)
+
     async def _settle(self) -> None:
         for pid, row in list(self.open.items()):
             legs = json.loads(str(row.get("legs") or "[]"))
+            sold = self.sold.get(pid, {})
             pay, done = 0, True
             for lg in legs:
+                s_n, s_cents = sold.get(str(lg["ticker"]), [0, 0])
+                if s_n >= int(row["n"]):  # all sold already: nothing to wait for
+                    pay += s_cents
+                    continue
                 try:
                     m = await self.e.client.get_market(lg["ticker"])
                 except Exception:  # noqa: BLE001
@@ -1178,14 +1233,17 @@ class HedgeScanner:
                 if m.result not in ("yes", "no"):
                     done = False
                     break
-                pay += 100 * int(row["n"]) if m.result == lg["side"] else 0
+                pay += s_cents + (100 * (int(row["n"]) - s_n) if m.result == lg["side"] else 0)
             if not done:
                 continue
             pnl = pay - int(row["cost_cents"])
+            early = "; ".join(f"sold {v[0]} early" for v in sold.values() if v[0]) or None
             self.e.datalog.write("hedge", id=pid, kind="settle", mode=row.get("mode"), rule=row.get("rule"),
                                  event=row.get("event"), category=row.get("category"),
-                                 n=row.get("n"), payout=pay, pnl=pnl)  # fmt: skip
+                                 n=row.get("n"), payout=pay, pnl=pnl,
+                                 note=early)  # fmt: skip
             self.open.pop(pid, None)
+            self.sold.pop(pid, None)
             logger.warning("HEDGE SETTLE %s -> %+dc", pid, pnl)
 
 
@@ -1196,6 +1254,10 @@ CITY = {"KXTEMPNYCHS": "NYC", "KXTEMPCHIHS": "Chicago", "KXTEMPMIAH": "Miami",
 def bets(rows: list[dict[str, Any]], today: str = "") -> list[dict[str, Any]]:
     """One line per bet (open joined with how it ended), newest first, for the dashboard."""
     ends = {str(r.get("id")): r for r in rows if r.get("kind") in ("settle", "close")}
+    sells: dict[str, list[str]] = {}
+    for r in rows:
+        if r.get("kind") == "sell":
+            sells.setdefault(str(r.get("id")), []).append(f"sold {r.get('n')} @{r.get('price')}¢")
     out = []
     for r in rows:
         if r.get("kind") != "open":
@@ -1207,7 +1269,7 @@ def bets(rows: list[dict[str, Any]], today: str = "") -> list[dict[str, Any]]:
                     "mode": r.get("mode") or "paper",
                     "shape": "pair" if len(legs) == 2 else "single", "n": r.get("n"),
                     "cost_cents": r.get("cost_cents"), "why": r.get("note"),
-                    "wanted": r.get("wanted"),
+                    "wanted": r.get("wanted"), "sold": sells.get(str(r.get("id"))),
                     "legs": [f"{lg['side'].upper()} {lg.get('label', '').split(' ', 1)[-1]} @{lg['price']}¢"
                              + (f" avg ({lg['fills'][0][0]}-{lg['fills'][-1][0]}¢)" if lg.get("fills") else "")
                              for lg in legs],
