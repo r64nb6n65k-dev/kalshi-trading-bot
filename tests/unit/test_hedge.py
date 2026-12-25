@@ -859,3 +859,82 @@ def test_live_order_limit_is_the_highest_price_taken(tmp_path: Path,
     asyncio.run(eng.hedge.cycle(NoHttp()))
     buys = [o for o in eng.orders if o[0] == "buy" and o[1] == t]
     assert buys == [("buy", t, "yes", 15, 71, 15)]  # one order: 15 contracts, limit 71c, never 75c
+
+
+# -- sell at 99c instead of waiting for settlement ----------------------------------------
+A, B = "KXTEMPMIAH-26DEC2510-T59.99", "KXTEMPMIAH-26DEC2510-T58.99"  # this morning's Miami pair
+
+
+def _held_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, books: dict[str, Any],
+               mode: str = "paper") -> Any:  # fmt: skip
+    eng = _setup(tmp_path, monkeypatch, [], books)
+    legs = [{"ticker": A, "side": "yes", "price": 1, "label": "YES 60° or above"},
+            {"ticker": B, "side": "no", "price": 57, "label": "NO 59° or above"}]
+    row = {"id": "p1", "kind": "open", "mode": mode, "rule": "4", "event": "KXTEMPMIAH-26DEC2510",
+           "n": 50, "cost_cents": 2990, "legs": json.dumps(legs)}
+    eng.datalog.write("hedge", **row)
+    return eng
+
+
+def _bid(price: int, n: int = 100) -> dict[str, Any]:  # someone bidding `price` for our NO
+    return {"yes": [], "no": [[price, n]]}
+
+
+def test_sells_the_leg_at_99_then_settles_the_rest(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(98)})
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]  # 98c: hold
+    eng.client.get_orderbook = _books_async({B: _bid(99)}, eng)  # NO 59+ now sells at 99c
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    s = [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+    assert len(s) == 1 and (s[0]["ticker"], s[0]["n"], s[0]["price"]) == (B, 50, 99)
+    assert s[0]["payout"] == 50 * 99 - fee_cents(99, 50)
+    asyncio.run(eng.hedge.cycle(NoHttp()))  # nothing left to sell
+    assert len([r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]) == 1
+    eng.results = {A: "no", B: "no"}  # settles: our YES leg loses, NO leg already sold
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    st = next(r for r in eng.datalog.rows("hedge") if r["kind"] == "settle")
+    assert st["payout"] == 50 * 99 - fee_cents(99, 50) and st["pnl"] == st["payout"] - 2990
+    b = hedge.bets([dict(r) for r in eng.datalog.rows("hedge")])[0]
+    assert b["sold"] == ["sold 50 @99¢"] and b["pnl"] == st["pnl"]
+
+
+def test_flip_after_selling_counts_other_leg(tmp_path: Path,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(99)})
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    eng.results = {A: "yes", B: "yes"}  # late flip: 60+ after all -> our YES leg pays
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    st = next(r for r in eng.datalog.rows("hedge") if r["kind"] == "settle")
+    assert st["payout"] == 50 * 99 - fee_cents(99, 50) + 5000
+
+
+def test_paper_sells_only_what_is_bid_for(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(99, n=20)})
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    s = [r["n"] for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+    assert s == [20, 20]
+    eng.hedge.__init__(eng)  # restart: remembers 40 sold
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert [r["n"] for r in eng.datalog.rows("hedge") if r["kind"] == "sell"] == [20, 20, 10]
+
+
+def test_sell_at_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    assert WeatherSettings().hedge_sell_at == 99
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(99)})
+    eng.ws.hedge_sell_at = 0
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+
+
+def test_live_sell_order_never_below_99(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(99)}, mode="live")
+    _go_live(eng)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    sells = [o for o in eng.orders if o[0] == "sell"]
+    assert sells and sells[0][1:5] == (B, "no", 50, 99)
+    assert next(r for r in eng.datalog.rows("hedge") if r["kind"] == "sell")["mode"] == "live"

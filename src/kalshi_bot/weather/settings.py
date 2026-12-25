@@ -278,6 +278,10 @@ class WeatherSettings(BaseModel):
     hedge_swing_min_minutes: float = Field(
         default=20.0, ge=0, description="Rule 5: never enter with fewer minutes left than this."
     )
+    hedge_sell_at: int = Field(
+        default=99, ge=0, le=99, description="Hedge: once a leg we hold can be sold at this "
+        "price or more, sell it instead of waiting for settlement. 0 = off (always hold).",
+    )
     hedge_swing_exit_minutes: float = Field(
         default=10.0, ge=0, description="Rule 5: with this many minutes left, sell if in the "
         "losing zone.",

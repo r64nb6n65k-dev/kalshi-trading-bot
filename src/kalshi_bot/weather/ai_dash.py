@@ -149,7 +149,7 @@ $('hwarn').innerHTML=(h.live?`<div class=warn>🔴 LIVE: real orders, ${h.live_s
 $('hwhy').innerHTML=(h.why||[]).map(r=>`<div class=call>${ct(r.t)} · <b>${esc(r.city)}</b> · ${esc(r.event)}<div class=why>${esc(r.note)}</div></div>`).join('')||'<div class=empty>No checks logged yet.</div>';
 $('hpos').innerHTML=(h.bets||[]).map(b=>`<div class=call>${ct(b.t)} · ${b.mode==='live'?'<span class=tag style="background:#b91c1c;color:#fff">LIVE</span> ':''}<b>${esc(b.city)}</b> · ${b.shape==='pair'?'hedged pair':'single'} · ×${b.n}${typeof b.wanted==='number'&&b.wanted>b.n?` of ${b.wanted} wanted`:''} · cost $${((b.cost_cents||0)/100).toFixed(2)} → `+
 (b.pnl==null?'<b>open</b>':`<b>${b.how==='close'?'sold early':'settled'}</b> <span class="${b.pnl>0?'pos':'neg'}">${money(b.pnl)}</span>`)+
-`<div class=why>${b.legs.map(esc).join(' + ')}${b.why?' · '+esc((b.why.match(/\\(([^)]*)\\)\\s*$/)||[])[1]||''):''}</div></div>`).join('')||'<div class=empty>No bets yet.</div>';}
+`<div class=why>${b.legs.map(esc).join(' + ')}${b.sold?' · <b>'+esc(b.sold.join(', '))+'</b>':''}${b.why?' · '+esc((b.why.match(/\\(([^)]*)\\)\\s*$/)||[])[1]||''):''}</div></div>`).join('')||'<div class=empty>No bets yet.</div>';}
 const w=d.wx||{},wb=w.board||{},ws_=w.status||{};
 $('wxsec').style.display=w.on?'':'none';$('btcsec').style.display=(d.ai_on||(d.chart||{}).on)?'':'none';
 if(w.on){$('h1').textContent=(d.ai_on||(d.chart||{}).on||h.on)?'🎯 Paper tests':'🌦️ Weather Claude';
