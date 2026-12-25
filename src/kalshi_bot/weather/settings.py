@@ -278,6 +278,10 @@ class WeatherSettings(BaseModel):
     hedge_swing_min_minutes: float = Field(
         default=20.0, ge=0, description="Rule 5: never enter with fewer minutes left than this."
     )
+    hedge_pair_gap_f: float = Field(
+        default=0.0, ge=0, description="Hourly pairs: also skip unless our forecast is at least "
+        "this many F outside the pair's losing zone (0 = off). Inside the zone is always skipped.",
+    )
     hedge_sell_at: int = Field(
         default=99, ge=0, le=99, description="Hedge: once a leg we hold can be sold at this "
         "price or more, sell it instead of waiting for settlement. 0 = off (always hold).",

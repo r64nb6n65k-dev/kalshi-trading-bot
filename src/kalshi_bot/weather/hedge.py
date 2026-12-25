@@ -279,7 +279,7 @@ def yes_now(m: Market, v: float) -> bool | None:
 def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws: Any,
                source: str = "", reading: float | None = None, pairs: bool = True,
                on_our_side: bool = False, log: list[dict[str, Any]] | None = None,
-               singles: bool = True) -> list[Idea]:  # fmt: skip
+               singles: bool = True, forecast: float | None = None) -> list[Idea]:  # fmt: skip
     """Rule 4: bets that win most of the time, from our own odds for each market.
 
     * one side of one market (e.g. NO on a bracket: loses only if it lands inside it)
@@ -345,11 +345,38 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
             if not y or not n:
                 continue
             p_hole = max(probs[no_m.ticker] - probs[yes_m.ticker], 0.0)
+            why = zone_problem(lo, hi, forecast, ws.hedge_pair_gap_f)
+            if why:
+                if log is not None:
+                    log.append({"what": f"YES {yes_m.yes_sub_title or ''} @{y}c + "
+                                        f"NO {no_m.yes_sub_title or ''} @{n}c",
+                                "fail": why, "ev": None, "p_lose": round(p_hole, 3)})  # fmt: skip
+                continue
             check(Idea("4", ev, cat, [Leg(yes_m.ticker, Side.YES, y, label=f"YES {yes_m.yes_sub_title or ''}"),
                                       Leg(no_m.ticker, Side.NO, n, label=f"NO {no_m.yes_sub_title or ''}")],
                        100, f"insured pair: loses only if it ends between the two levels{tag}"), p_hole)  # fmt: skip
     return out
 
+
+
+def _strike(m: Market) -> float | None:
+    v = m.floor_strike if m.floor_strike is not None else m.cap_strike
+    return float(v) if v is not None else None
+
+
+def zone_problem(lo: Market, hi: Market, forecast: float | None, gap: float) -> str:
+    """A ladder pair loses only if the reading ends between its two levels. Skip it if
+    our own forecast lands in that zone, or within ``gap`` F of it. "" = fine."""
+    a, b = _strike(lo), _strike(hi)
+    if forecast is None or a is None or b is None:
+        return ""
+    a, b = min(a, b), max(a, b)
+    if a < forecast <= b:
+        return f"forecast {forecast:.1f}F is inside the losing zone"
+    dist = min(abs(forecast - a), abs(forecast - b))
+    if dist < gap:
+        return f"forecast {forecast:.1f}F only {dist:.1f}F from the losing zone"
+    return ""
 
 
 # -- rule 5: Bitcoin swing (real swing vs the swing the market is pricing) ------------
@@ -514,6 +541,7 @@ class HedgeScanner:
         self.status: dict[str, Any] = {}
         self._rebuilt = False
         self.readings: dict[str, float] = {}  # hourly event -> live reading used for its odds
+        self.forecasts: dict[str, float] = {}  # hourly event -> where we think it ends (mu)
         self.ex_idx: dict[str, int | None] = {}  # ticker -> exchange_index (for real orders)
         self.why: dict[str, str] = {}  # hourly event -> what the odds saw / why it was skipped
         self.look_at: dict[str, tuple[str, datetime]] = {}  # event -> (last logged line, when)
@@ -623,7 +651,8 @@ class HedgeScanner:
                 pairs_ok = not hourly or self._pairs_ok(series, now)
                 found = odds_ideas(et, cat, ms, probs, ws, source, reading=self.readings.get(et),
                                    pairs=pairs_ok, on_our_side=hourly and ws.hedge_single_on_our_side,
-                                   log=log, singles=ws.hedge_singles)  # fmt: skip
+                                   log=log, singles=ws.hedge_singles,
+                                   forecast=self.forecasts.get(et) if hourly else None)  # fmt: skip
                 if hourly:
                     head = self.why.get(et, source) + ("" if pairs_ok else " · pairs off (night or LA)")
                     head += "" if ws.hedge_singles else " · singles off"
@@ -776,6 +805,7 @@ class HedgeScanner:
                 self.why[et] = "skipped: no live reading and no forecast"
                 return {}, ""
             probs = {m.ticker: p for m in ms if (p := threshold_prob(m, mu, sigma)) is not None}
+            self.forecasts[et] = mu
             self.why[et] = src + ("" if lead_h <= 2 else f" (reading {lead_h:.1f} h away)")
             return probs, src
         if not e.ws.hedge_wx_daily:
