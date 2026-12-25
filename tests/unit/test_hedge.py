@@ -85,6 +85,7 @@ def test_fair_chance_math() -> None:
 class Ws:
     fee_rate, hedge_max_hole, hedge_max_loss_x, hedge_min_ev_cents, hedge_vol_mult = 0.07, 0.15, 3.0, 2.0, 1.0
     sure_contracts, hedge_max_market_against = 50, 0.75
+    hedge_pair_gap_f = 0.0
 
 
 def test_odds_pair_only_when_hole_small_and_loss_capped() -> None:
@@ -938,3 +939,29 @@ def test_live_sell_order_never_below_99(tmp_path: Path, monkeypatch: pytest.Monk
     sells = [o for o in eng.orders if o[0] == "sell"]
     assert sells and sells[0][1:5] == (B, "no", 50, 99)
     assert next(r for r in eng.datalog.rows("hedge") if r["kind"] == "sell")["mode"] == "live"
+
+
+# -- never bet a pair whose losing zone holds our own forecast ------------------------------
+def _gm(t: str, strike: float) -> Market:
+    return Market.model_validate({"ticker": t, "strike_type": "greater", "floor_strike": strike})
+
+
+def test_zone_problem_inside_always_skipped() -> None:
+    lo, hi = _gm("T28.99", 28.99), _gm("T29.99", 29.99)  # loses only if it ends 29.xx
+    assert "inside the losing zone" in hedge.zone_problem(lo, hi, 29.7, 0.0)  # Chicago noon today
+    assert hedge.zone_problem(lo, hi, 31.4, 0.0) == ""
+    assert hedge.zone_problem(lo, hi, None, 1.0) == ""
+    assert "only 0.6F" in hedge.zone_problem(_gm("a", 31.99), _gm("b", 32.99), 31.4, 1.0)
+    assert hedge.zone_problem(_gm("a", 31.99), _gm("b", 32.99), 30.9, 1.0) == ""
+
+
+def test_pair_with_forecast_in_zone_is_skipped() -> None:
+    # Chicago noon today: YES 30+ @4c + NO 29+ @59c, forecast 29.7F, our odds said 13% lose.
+    lo = M(mk("T28.99", "greater", 28.99, None, 41, 40, label="29° or above"))
+    hi = M(mk("T29.99", "greater", 29.99, None, 4, 3, label="30° or above"))
+    probs = {"T28.99": 0.55, "T29.99": 0.42}
+    log: list[dict[str, Any]] = []
+    found = hedge.odds_ideas("EV", "C", [lo, hi], probs, Ws(), singles=False, forecast=29.7, log=log)
+    assert found == []
+    assert "inside the losing zone" in log[0]["fail"]
+    assert hedge.odds_ideas("EV", "C", [lo, hi], probs, Ws(), singles=False)  # old way: taken
