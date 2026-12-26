@@ -548,6 +548,7 @@ class HedgeScanner:
         self._live_ids: set[str] = set()
         # position id -> ticker -> [contracts sold early, cents received after fee]
         self.sold: dict[str, dict[str, list[int]]] = {}
+        self.touched: set[str] = set()  # events where live orders filled (one try per event)
 
     def _rebuild(self) -> None:
         self._rebuilt = True
@@ -565,7 +566,7 @@ class HedgeScanner:
                     self.closed.add((str(r.get("event")), str(r.get("rule"))))
 
     def _holding_event(self, ev: str, rule: str) -> bool:
-        if (ev, rule) in self.closed:
+        if (ev, rule) in self.closed or ev in self.touched:
             return True
         return any(r.get("event") == ev and r.get("rule") == rule for r in self.open.values())
 
@@ -683,7 +684,7 @@ class HedgeScanner:
             if checks >= ws.hedge_max_checks:
                 break  # the rest wait for the next sweep (keeps Kalshi calls sane)
             checks += 1
-            if await self._try(idea, now):
+            if await self._try(idea, now) or idea.event in self.touched:
                 done.add(key)
 
     def _look(self, et: str, series: str, now: datetime, head: str, log: list[dict[str, Any]],
@@ -783,6 +784,13 @@ class HedgeScanner:
                         # the faster it's moving.
                         cap = e.ws.hedge_trend_max_per_hour
                         slope = max(-cap, min(cap, slope))
+                        fast = e.ws.hedge_unsure_speed_f
+                        if fast and abs(slope) >= fast:
+                            # Unsure means skip: moving this fast, nobody (us included)
+                            # can tell where it ends up within a degree.
+                            self.why[et] = (f"skipped: now {now_t:.1f}F, moving {slope:+.1f}F/hr - "
+                                            "too fast to call, sitting this hour out")  # fmt: skip
+                            return {}, ""
                         mu = now_t + slope * lead_h
                         sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h) + 0.5 * abs(slope) * lead_h
                         src = (f"now {now_t:.1f}F, moving {slope:+.1f}F/hr, ~{mu:.1f}F at the reading")
@@ -1057,6 +1065,10 @@ class HedgeScanner:
                 logger.error("hedge live check: %s", msg)
                 self.e.datalog.write("order_error", ticker=lg.ticker, reason=msg)
                 fills[i] = (lg, held, got)
+        if any(f for _, f, _ in fills):
+            # Real contracts on this market now: never open another pair on it, even if
+            # this one half-filled and couldn't be sold back.
+            self.touched.add(idea.event)
         if len(fills) == len(idea.legs):
             keep = min(f for _, f, _ in fills)
         # Unwind anything beyond the matched sets, and record what it cost.

@@ -299,8 +299,12 @@ class WeatherSettings(BaseModel):
         "change to the reading hour to trust.",
     )
     hedge_max_market_against: float = Field(
-        default=0.75, gt=0, le=1, description="Rule 4: skip a bet when the market's own prices "
-        "say we lose more often than this.",
+        default=0.55, gt=0, le=1, description="Rule 4: skip a bet when the market's own prices "
+        "say we lose more often than this (the crowd has been right when it's that sure).",
+    )
+    hedge_unsure_speed_f: float = Field(
+        default=2.0, ge=0, description="Hourly temps: no bets while the reading is moving this "
+        "many F an hour or faster - too fast to tell where it ends up (0 = off).",
     )
     hedge_max_days: float = Field(
         default=1.0, gt=0, description="Hedge: only markets that close within this many days."

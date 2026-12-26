@@ -328,6 +328,7 @@ def test_coin_trade_logs_its_math(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     eng.ws.hedge_insured = True
     eng.ws.hedge_singles = True  # singles are off by default now
     eng.ws.hedge_crypto_odds, eng.ws.hedge_swing = True, False  # old rule-4 crypto path
+    eng.ws.hedge_max_market_against = 0.75  # this test checks the logged math, not the gate
     calls: list[int] = []
 
     async def candles(http: Any, coin: str, gran: int, count: int, now: Any) -> list[Candle]:
@@ -736,6 +737,7 @@ def test_no_trend_no_bet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 # -- "why no bet" log ------------------------------------------------------------------------
 def test_why_no_bet_logged_for_cold_front(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     eng = _chicago(tmp_path, monkeypatch, 46.0, [55.0, 52.75, 50.5, 48.25, 46.0], 42, 22)
+    eng.ws.hedge_unsure_speed_f = 0  # this test checks the log line, not the fast-move skip
     asyncio.run(eng.hedge.cycle(NoHttp()))
     looks = list(eng.datalog.rows("hedge_look"))
     assert len(looks) == 1 and looks[0]["city"] == "Chicago"
@@ -965,3 +967,44 @@ def test_pair_with_forecast_in_zone_is_skipped() -> None:
     assert found == []
     assert "inside the losing zone" in log[0]["fail"]
     assert hedge.odds_ideas("EV", "C", [lo, hi], probs, Ws(), singles=False)  # old way: taken
+
+
+# -- unsure means skip, don't bet against a confident crowd, one try per market -----------
+def test_defaults_for_the_two_gates() -> None:
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    ws = WeatherSettings()
+    assert ws.hedge_max_market_against == 0.55 and ws.hedge_unsure_speed_f == 2.0
+
+
+def test_crowd_gate_skips_what_the_market_is_sure_of() -> None:
+    # Like this morning's NYC 10am pair: YES 42+ @1c + NO 41+ @34c -> market 65% in the gap.
+    lo = M(mk("T40.99", "greater", 40.99, None, 68, 66, label="41° or above"))
+    hi = M(mk("T41.99", "greater", 41.99, None, 1, 0, label="42° or above"))
+    probs = {"T40.99": 0.35, "T41.99": 0.25}
+    ws = Ws()
+    ws.hedge_max_market_against = 0.55
+    log: list[dict[str, Any]] = []
+    assert hedge.odds_ideas("EV", "C", [lo, hi], probs, ws, singles=False, log=log) == []
+    assert "market 65% sure we lose" in log[0]["fail"]
+
+
+def test_unsure_means_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _chicago(tmp_path, monkeypatch, 46.0, [40.0, 42.0, 44.0, 46.0], 42, 70)  # +4F/hr
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "open"]
+    assert any("too fast to call" in str(v) for v in eng.hedge.why.values())
+    eng = _chicago(tmp_path / "b", monkeypatch, 46.0, [40.0, 42.0, 44.0, 46.0], 42, 70)
+    eng.ws.hedge_unsure_speed_f = 0  # off: bets as before
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert [r for r in eng.datalog.rows("hedge") if r["kind"] == "open"]
+
+
+def test_half_fill_one_try(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Leg 2 doesn't fill and the sell-back of leg 1 fails: no second try on the same market.
+    eng = _live(tmp_path, monkeypatch, fills={"buy:W-B43.5": 0, "sell:W-T42": 0})
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    first = len([o for o in eng.orders if o[0] == "buy"])
+    assert eng.hedge.touched
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert len([o for o in eng.orders if o[0] == "buy"]) == first  # nothing more bought there
