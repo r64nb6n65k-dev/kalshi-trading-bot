@@ -1,0 +1,399 @@
+"""AI bot: every 30 seconds, for each city's next hourly temperature market. About half
+an hour before it closes, Claude sees the picture and picks one bet or none. Paper or
+live is set by the start command only."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+
+from kalshi_bot.aibot.core import CITIES, Bet, Log, Picture, Settings, bets, parse, prompt
+from kalshi_bot.exchange.models import Action, Market, OrderRequest, OrderType, Side, TimeInForce
+from kalshi_bot.weather import analyst
+from kalshi_bot.weather.fees import fee_cents
+from kalshi_bot.weather.fifteen import book_quotes
+from kalshi_bot.weather.sure import parse_ts
+
+logger = logging.getLogger("kalshi_bot.aibot")
+
+
+class AIBot:
+    def __init__(
+        self,
+        client: Any,
+        s: Settings,
+        log: Log,
+        live: bool = False,
+        http: Any = None,
+        now_fn: Any = None,
+    ) -> None:
+        self.k, self.s, self.log, self.live = client, s, log, live
+        self.http = http
+        self.now_fn = now_fn or (lambda: datetime.now(UTC))
+        self.mode = "live" if live else "paper"
+        self.asked: set[str] = set()
+        self.open: dict[str, dict[str, Any]] = {}
+        self.index_ids: dict[str, str] = {}
+        self._nws: dict[str, tuple[datetime, Any]] = {}
+        self.status: dict[str, Any] = {"mode": self.mode, "cities": {}, "error": None}
+        for r in log.rows():
+            if r.get("type") == "ask":
+                self.asked.add(str(r.get("event")))
+            elif r.get("type") == "open":
+                self.open[str(r["id"])] = r
+            elif r.get("type") == "settle":
+                self.open.pop(str(r.get("id")), None)
+
+    # -- data -----------------------------------------------------------------------
+    async def _index(self, series: str, now: datetime) -> list[tuple[datetime, float]]:
+        ids = [self.index_ids[series]] if series in self.index_ids else CITIES[series][1]
+        for cid in ids:
+            try:
+                data = await self.k.get_weather_index(cid, last_sec=3 * 3600 + 600)
+            except Exception:
+                continue
+            pts = sorted(
+                (datetime.fromtimestamp(int(p["t"]) / 1000, tz=UTC), float(p["v"]))
+                for p in data.get("timeseries") or []
+                if p.get("v") is not None
+            )
+            if pts:
+                self.index_ids[series] = cid
+                return pts
+        return []
+
+    async def _get(self, url: str) -> Any:
+        hit = self._nws.get(url)
+        if hit and (self.now_fn() - hit[0]).total_seconds() < 900:
+            return hit[1]
+        if self.http is None:
+            self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": "kalshi-aibot"})
+        r = await self.http.get(url)
+        r.raise_for_status()
+        data = r.json()
+        self._nws[url] = (self.now_fn(), data)
+        return data
+
+    async def _forecast(self, series: str, now: datetime) -> list[tuple[datetime, float, str]]:
+        _, _, _, lat, lon = CITIES[series]
+        try:
+            pts = await self._get(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
+            data = await self._get(pts["properties"]["forecastHourly"])
+        except Exception:
+            return []
+        out = []
+        for p in (data.get("properties") or {}).get("periods") or []:
+            t = parse_ts(p.get("startTime"))
+            if t is not None and now - timedelta(hours=1) <= t <= now + timedelta(hours=5):
+                out.append((t, float(p.get("temperature")), str(p.get("shortForecast") or "")))
+        return out
+
+    # -- loop -----------------------------------------------------------------------
+    async def step(self) -> None:
+        now = self.now_fn()
+        self.status["checked_at"] = now.isoformat(timespec="seconds")
+        try:
+            await self._settle()
+        except Exception as exc:
+            logger.exception("aibot: settle failed")
+            self.status["error"] = f"settle: {exc}"[:200]
+        for series in CITIES:
+            try:
+                await self._city(series, now)
+            except Exception as exc:
+                logger.exception("aibot: %s failed", series)
+                self.status["cities"][CITIES[series][0]] = f"error: {exc}"[:200]
+
+    async def _city(self, series: str, now: datetime) -> None:
+        city = CITIES[series][0]
+        ms: list[Market] = await self.k.get_all_markets(series_ticker=series, status="open")
+        events: dict[str, list[Market]] = {}
+        closes: dict[str, datetime] = {}
+        for m in ms:
+            c = parse_ts(m.close_time)
+            if c and c > now:
+                ev = m.event_ticker or m.ticker.rsplit("-", 1)[0]
+                events.setdefault(ev, []).append(m)
+                closes[ev] = min(c, closes.get(ev, c))
+        if not events:
+            self.status["cities"][city] = "no open market"
+            return
+        et = min(closes, key=lambda e: closes[e])
+        group, close = events[et], closes[et]
+        mins = (close - now).total_seconds() / 60
+        if et in self.asked:
+            self.status["cities"][city] = f"{et}: already decided"
+            return
+        if not self.s.min_minutes <= mins <= self.s.max_minutes:
+            self.status["cities"][city] = (
+                f"{et}: closes in {mins:.0f} min, "
+                f"asks at {self.s.max_minutes:.0f}-{self.s.min_minutes:.0f}"
+            )
+            return
+        await self._decide(series, et, group, close, now)
+
+    async def _decide(
+        self, series: str, et: str, ms: list[Market], close: datetime, now: datetime
+    ) -> None:
+        city, _, tz, _, _ = CITIES[series]
+        key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+        if not key:
+            self.status["error"] = "Add ANTHROPIC_API_KEY in Railway Variables."
+            return
+        day = now.date().isoformat()
+        spent = sum(
+            float(r.get("cost_cents") or 0)
+            for r in self.log.rows("ask")
+            if str(r.get("t", "")).startswith(day)
+        )
+        if spent >= self.s.budget_cents:
+            self.status["error"] = f"daily Claude budget used (${spent / 100:.2f})"
+            return
+        index = await self._index(series, now)
+        reading = (close + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
+        pic = Picture(city, tz, now, close, reading, index, await self._forecast(series, now))
+        choices = bets(ms, index[-1][1] if index else None, self.s.contracts, self.s.fee_rate)
+        if not choices:
+            return
+        text_in = prompt(pic, ms, choices)
+        text, cost = await self._ask(key, text_in)
+        data = parse(text, {b.id for b in choices})
+        self.asked.add(et)
+        pick = next((b for b in choices if b.id == data["pick"]), None)
+        self.log.write(
+            "ask",
+            event=et,
+            city=city,
+            model=self.s.model,
+            mode=self.mode,
+            expect_f=data["expect_f"],
+            confidence=data["confidence"],
+            pick=pick.text() if pick else "none",
+            reasoning=data["reasoning"],
+            cost_cents=round(cost, 2),
+            minutes_left=round((close - now).total_seconds() / 60, 1),
+            index_f=index[-1][1] if index else None,
+            prompt=text_in[:5000],
+        )
+        self.status["cities"][city] = f"{et}: {'bet ' + pick.id if pick else 'no bet'}"
+        if pick is not None:
+            await self._buy(et, city, pick, data, now)
+
+    async def _ask(self, key: str, text_in: str) -> tuple[str, float]:
+        if self.http is None:
+            self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": "kalshi-aibot"})
+        from kalshi_bot.aibot.core import SYSTEM
+
+        resp = await self.http.post(
+            analyst.ANTHROPIC,
+            headers={
+                "x-api-key": key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": self.s.model,
+                "max_tokens": 700,
+                "system": SYSTEM,
+                "messages": [{"role": "user", "content": text_in}],
+            },
+            timeout=90.0,
+        )
+        body = resp.json()
+        if resp.status_code != 200:
+            raise RuntimeError(f"Claude API {resp.status_code}: {str(body)[:200]}")
+        text = "".join(
+            b.get("text", "") for b in body.get("content", []) if b.get("type") == "text"
+        )
+        return text, analyst.cost_cents(self.s.model, body.get("usage") or {})
+
+    # -- buying ---------------------------------------------------------------------
+    async def _buy(
+        self, et: str, city: str, pick: Bet, data: dict[str, Any], now: datetime
+    ) -> None:
+        s = self.s
+        prices: list[int] = []
+        sizes: list[int] = []
+        for t, side, _, _ in pick.legs:
+            q = book_quotes(await self.k.get_orderbook(t), side)
+            if not q or not q[0]:
+                self.log.write("skip", event=et, city=city, why=f"nobody selling {side.value} {t}")
+                return
+            prices.append(int(q[0]))
+            sizes.append(int(q[1]))
+        n = min([s.contracts, *sizes])
+
+        def cost_of(k: int) -> int:
+            return sum(p * k + fee_cents(p, k, s.fee_rate) for p in prices)
+
+        while s.dollars and n > 0 and cost_of(n) > s.dollars * 100:
+            n -= 1
+        if n < 1:
+            self.log.write("skip", event=et, city=city, why="too small")
+            return
+        legs: list[dict[str, Any]] = []
+        for (t, side, _, label), price in zip(pick.legs, prices, strict=True):
+            got_n, got_p = n, price
+            if self.live:
+                got_n, got_p = await self._order(t, side, n, price)
+            legs.append(
+                {
+                    "ticker": t,
+                    "side": side.value,
+                    "price": got_p,
+                    "n": got_n,
+                    "label": f"{side.value.upper()} {label}",
+                }
+            )
+            if self.live and got_n < n:
+                break  # a leg missed: don't buy the rest
+        held = [lg for lg in legs if lg["n"] > 0]
+        if not held:
+            self.log.write("skip", event=et, city=city, why="orders didn't fill")
+            return
+        cost = sum(
+            lg["price"] * lg["n"] + fee_cents(lg["price"], lg["n"], s.fee_rate) for lg in held
+        )
+        pid = f"{et}|{now.isoformat(timespec='seconds')}"
+        note = (
+            ""
+            if len(held) == len(pick.legs) and len({lg["n"] for lg in held}) == 1
+            else "only part of the bet filled - holding what filled"
+        )
+        row = self.log.write(
+            "open",
+            id=pid,
+            event=et,
+            city=city,
+            mode=self.mode,
+            kind=pick.kind,
+            bet=pick.text(),
+            wins_if=pick.wins_if,
+            legs=held,
+            cost_cents=cost,
+            confidence=data["confidence"],
+            expect_f=data["expect_f"],
+            reasoning=data["reasoning"],
+            note=note,
+        )
+        self.open[pid] = row
+        logger.warning(
+            "AIBOT %s %s: %s (%s)", self.mode.upper(), et, pick.text(), data["reasoning"][:120]
+        )
+
+    async def _order(self, ticker: str, side: Side, n: int, price: int) -> tuple[int, int]:
+        o = OrderRequest(
+            ticker=ticker,
+            action=Action.BUY,
+            side=side,
+            count=n,
+            type=OrderType.LIMIT,
+            yes_price=price if side is Side.YES else None,
+            no_price=price if side is Side.NO else None,
+            time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+        )
+        try:
+            resp = await self.k.create_order(o)
+        except Exception as exc:
+            self.log.write(
+                "order",
+                ticker=ticker,
+                side=side.value,
+                n=n,
+                price=price,
+                filled=0,
+                error=str(exc)[:300],
+            )
+            return 0, price
+        filled, got = int(resp.fill_count or 0), int(resp.outcome_fill_price or price)
+        self.log.write(
+            "order",
+            ticker=ticker,
+            side=side.value,
+            n=n,
+            price=price,
+            filled=filled,
+            fill_price=got,
+            order_id=resp.order_id,
+        )
+        return filled, got
+
+    async def _settle(self) -> None:
+        for pid, row in list(self.open.items()):
+            pay, done = 0, True
+            for lg in row.get("legs") or []:
+                m = await self.k.get_market(lg["ticker"])
+                res = str(m.result or "").lower()
+                if res not in ("yes", "no"):
+                    done = False
+                    break
+                pay += 100 * int(lg["n"]) if res == lg["side"] else 0
+            if not done:
+                continue
+            pnl = pay - int(row.get("cost_cents") or 0)
+            self.log.write(
+                "settle",
+                id=pid,
+                event=row.get("event"),
+                city=row.get("city"),
+                mode=row.get("mode"),
+                payout=pay,
+                pnl=pnl,
+            )
+            self.open.pop(pid, None)
+
+    async def run(self) -> None:
+        while True:
+            await self.step()
+            await asyncio.sleep(self.s.loop_seconds)
+
+
+def board(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    opens = {r["id"]: r for r in rows if r.get("type") == "open"}
+    ends = {r["id"]: r for r in rows if r.get("type") == "settle"}
+    out = []
+    for pid, r in opens.items():
+        e = ends.get(pid)
+        out.append(
+            {
+                **{
+                    k: r.get(k)
+                    for k in (
+                        "t",
+                        "city",
+                        "event",
+                        "mode",
+                        "bet",
+                        "reasoning",
+                        "confidence",
+                        "expect_f",
+                        "cost_cents",
+                        "note",
+                    )
+                },
+                "pnl": e.get("pnl") if e else None,
+                "status": "open" if not e else ("won" if int(e.get("pnl") or 0) > 0 else "lost"),
+            }
+        )
+    out.sort(key=lambda b: str(b["t"]), reverse=True)
+    done = [b for b in out if b["status"] != "open"]
+    asks = [r for r in rows if r.get("type") == "ask"]
+    return {
+        "bets": out,
+        "settled": len(done),
+        "won": sum(b["status"] == "won" for b in done),
+        "pnl": sum(int(b["pnl"] or 0) for b in done),
+        "open": len(out) - len(done),
+        "asks": list(reversed(asks))[:60],
+        "spent_cents": round(sum(float(r.get("cost_cents") or 0) for r in asks), 2),
+    }
+
+
+def dumps(x: Any) -> str:
+    return json.dumps(x, default=str)
