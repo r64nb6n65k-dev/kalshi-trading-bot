@@ -334,3 +334,68 @@ def test_dashboard(tmp_path: Path) -> None:
     assert web.to_csv(bot.log.rows()).startswith(b"t,type")
     js = re.search(r"<script>(.*)</script>", web.PAGE, re.S).group(1)  # type: ignore[union-attr]
     (tmp_path / "p.js").write_text(js)
+
+
+def test_buys_up_the_book_until_all_contracts_fill(tmp_path: Path) -> None:
+    # Like NYC today: only 10 at the best price. Now it keeps going up to get all 50.
+    bot, k, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+    )
+    t = f"{EV}-T72.99"
+
+    async def book(tk: str) -> dict[str, Any]:  # YES for sale: 10 @66, 15 @67, 100 @68
+        return {"yes": [[60, 100]], "no": [[34, 10], [33, 15], [32, 100]]} if tk == t else {}
+
+    k.get_orderbook = book  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    o = bot.log.rows("open")[0]
+    leg = o["legs"][0]
+    want = 66 * 10 + fee_cents(66, 10) + 67 * 15 + fee_cents(67, 15) + 68 * 25 + fee_cents(68, 25)
+    assert leg["n"] == 50 and leg["top"] == 68 and o["cost_cents"] == want
+
+
+def test_live_order_goes_at_highest_price_needed(tmp_path: Path) -> None:
+    bot, k, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+        live=True,
+    )
+
+    async def book(tk: str) -> dict[str, Any]:
+        return {"yes": [[60, 100]], "no": [[34, 10], [33, 15], [32, 100]]}
+
+    k.get_orderbook = book  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    o = k.orders[0]
+    assert (o.count, o.yes_price, o.time_in_force.value) == (50, 68, "immediate_or_cancel")
+
+
+def test_max_price_and_thin_book(tmp_path: Path) -> None:
+    bot, k, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+        max_price=67,
+    )
+
+    async def book(tk: str) -> dict[str, Any]:
+        return {"yes": [[60, 100]], "no": [[34, 10], [33, 15], [32, 100]]}
+
+    k.get_orderbook = book  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    assert bot.log.rows("open")[0]["legs"][0]["n"] == 25  # stops at 67c: only 25 for sale
