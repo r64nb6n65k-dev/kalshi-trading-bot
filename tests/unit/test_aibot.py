@@ -1,0 +1,336 @@
+"""AI bot tests: fake Kalshi + fake Claude."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kalshi_bot.aibot.bot import AIBot, board
+from kalshi_bot.aibot.core import Log, Settings, bets, parse
+from kalshi_bot.exchange.models import Market, Order, Side
+from kalshi_bot.weather.fees import fee_cents
+
+NOW = datetime(2026, 12, 26, 20, 25, tzinfo=UTC)  # 3:25pm Eastern
+CLOSE = NOW + timedelta(minutes=30)  # 3:55pm close, 4pm reading
+EV = "KXTEMPMIAH-26DEC2616"
+
+
+def mk(v: float, ya: int, yb: int) -> Market:
+    return Market.model_validate(
+        {
+            "ticker": f"{EV}-T{v}",
+            "event_ticker": EV,
+            "strike_type": "greater",
+            "floor_strike": v,
+            "yes_ask": ya,
+            "yes_bid": yb,
+            "status": "active",
+            "close_time": CLOSE.isoformat(),
+        }
+    )
+
+
+MARKETS = [mk(71.99, 97, 95), mk(72.99, 66, 64), mk(73.99, 30, 28), mk(74.99, 5, 3)]
+
+
+class FakeK:
+    def __init__(self) -> None:
+        self.ms = list(MARKETS)
+        self.results: dict[str, str] = {}
+        self.orders: list[Any] = []
+        self.fill: dict[str, int] = {}
+
+    async def get_all_markets(self, **p: Any) -> list[Market]:
+        return self.ms if p.get("series_ticker") == "KXTEMPMIAH" else []
+
+    async def get_weather_index(self, cid: str, last_sec: int = 1200) -> dict[str, Any]:
+        if cid != "miami":
+            raise RuntimeError("404")
+        pts = [
+            {"t": int((NOW - timedelta(minutes=5 + m)).timestamp() * 1000), "v": 73.8 - m / 120}
+            for m in range(0, 180, 5)
+        ]
+        return {"timeseries": pts}
+
+    async def get_orderbook(self, t: str) -> dict[str, Any]:
+        m = next(x for x in self.ms if x.ticker == t)
+        return {"yes": [[m.yes_bid, 100]], "no": [[100 - (m.yes_ask or 0), 100]]}
+
+    async def get_market(self, t: str) -> Market:
+        return Market.model_validate({"ticker": t, "result": self.results.get(t, "")})
+
+    async def create_order(self, o: Any) -> Order:
+        self.orders.append(o)
+        n = self.fill.get(o.ticker, o.count)
+        price = o.yes_price or o.no_price
+        return Order.model_validate(
+            {
+                "order_id": f"o{len(self.orders)}",
+                "ticker": o.ticker,
+                "fill_count": n,
+                "outcome_fill_price": price,
+            }
+        )
+
+
+class FakeHttp:
+    """Answers the weather service and Claude."""
+
+    def __init__(self, reply: dict[str, Any]) -> None:
+        self.reply, self.prompts = reply, []
+
+    async def get(self, url: str) -> Any:
+        if "/points/" in url:
+            body = {"properties": {"forecastHourly": "https://api.weather.gov/fc"}}
+        else:
+            body = {
+                "properties": {
+                    "periods": [
+                        {
+                            "startTime": (NOW + timedelta(hours=h)).isoformat(),
+                            "temperature": 74,
+                            "shortForecast": "Sunny",
+                        }
+                        for h in range(4)
+                    ]
+                }
+            }
+        return _Resp(200, body)
+
+    async def post(
+        self, url: str, headers: Any = None, json: Any = None, timeout: Any = None
+    ) -> Any:
+        self.prompts.append(json["messages"][0]["content"])
+        text = __import__("json").dumps(self.reply)
+        return _Resp(
+            200,
+            {
+                "content": [{"type": "text", "text": text}],
+                "usage": {"input_tokens": 2000, "output_tokens": 300},
+            },
+        )
+
+
+class _Resp:
+    def __init__(self, code: int, body: Any) -> None:
+        self.status_code, self.body = code, body
+
+    def json(self) -> Any:
+        return self.body
+
+    def raise_for_status(self) -> None:
+        pass
+
+
+def make(
+    tmp: Path, reply: dict[str, Any], live: bool = False, **kw: Any
+) -> tuple[AIBot, FakeK, FakeHttp, list[datetime]]:
+    k, http, clock = FakeK(), FakeHttp(reply), [NOW]
+    bot = AIBot(k, Settings(**kw), Log(tmp), live=live, http=http, now_fn=lambda: clock[0])
+    return bot, k, http, clock
+
+
+@pytest.fixture(autouse=True)
+def key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
+
+
+def pick_id(label: str, side: str) -> str:
+    for b in bets(MARKETS, 73.8, 50, 0.07):
+        if b.kind == "single" and b.legs[0][3] == label and b.legs[0][1].value == side:
+            return b.id
+    raise AssertionError("no such bet")
+
+
+def test_claude_sees_the_picture_and_paper_bet_settles(tmp_path: Path) -> None:
+    # Like the user's own Miami trade: near 74, forecast holds 74 -> YES 73 or above.
+    bid = pick_id("73 or above", "yes")
+    bot, k, http, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": bid,
+            "reasoning": "Holding near 74 and the forecast keeps it there.",
+        },
+    )
+    asyncio.run(bot.step())
+    p = http.prompts[0]
+    assert (
+        "Miami" in p and "Kalshi index now: 73.80F" in p and "74F Sunny" in p and "73 or above" in p
+    )
+    o = list(bot.log.rows("open"))
+    assert (
+        len(o) == 1
+        and o[0]["mode"] == "paper"
+        and o[0]["legs"][0]["price"] == 66
+        and o[0]["legs"][0]["n"] == 50
+    )
+    assert o[0]["cost_cents"] == 66 * 50 + fee_cents(66, 50)
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 1  # one decision per market
+    k.results = {f"{EV}-T72.99": "yes"}
+    asyncio.run(bot.step())
+    st = bot.log.rows("settle")[0]
+    assert st["pnl"] == 5000 - o[0]["cost_cents"]
+    b = board(bot.log.rows())
+    assert (
+        b["won"] == 1
+        and b["bets"][0]["status"] == "won"
+        and "forecast" in b["bets"][0]["reasoning"]
+    )
+
+
+def test_none_means_no_bet_but_decision_logged(tmp_path: Path) -> None:
+    bot, _, _, _ = make(
+        tmp_path,
+        {"expect_f": 73.0, "confidence": 40, "pick": "none", "reasoning": "Too close to call."},
+    )
+    asyncio.run(bot.step())
+    assert (
+        bot.log.rows("open") == [] and bot.log.rows("ask")[0]["reasoning"] == "Too close to call."
+    )
+
+
+def test_only_asks_in_the_window(tmp_path: Path) -> None:
+    bot, _, http, clock = make(tmp_path, {"pick": "none"})
+    clock[0] = NOW - timedelta(minutes=30)  # 60 min before close
+    asyncio.run(bot.step())
+    assert http.prompts == [] and "asks at" in bot.status["cities"]["Miami"]
+
+
+def test_daily_budget_stops_asking(tmp_path: Path) -> None:
+    bot, _, http, _ = make(tmp_path, {"pick": "none"}, budget_cents=1)
+    bot.log.write("ask", event="X", cost_cents=5)
+    asyncio.run(bot.step())
+    assert http.prompts == [] and "budget" in bot.status["error"]
+
+
+def test_live_places_real_orders_at_the_ask(tmp_path: Path) -> None:
+    bot, k, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+        live=True,
+    )
+    asyncio.run(bot.step())
+    o = k.orders[0]
+    assert (o.ticker, o.side, o.count, o.yes_price) == (f"{EV}-T72.99", Side.YES, 50, 66)
+    assert bot.log.rows("open")[0]["mode"] == "live"
+
+
+def test_paper_never_orders(tmp_path: Path) -> None:
+    bot, k, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+    )
+    asyncio.run(bot.step())
+    assert k.orders == []
+
+
+def test_live_pair_half_fill_is_recorded_honestly(tmp_path: Path) -> None:
+    pair = next(b for b in bets(MARKETS, 73.8, 50, 0.07) if b.kind == "pair")
+    bot, k, _, _ = make(
+        tmp_path, {"expect_f": 74.0, "confidence": 80, "pick": pair.id, "reasoning": "x"}, live=True
+    )
+    k.fill = {pair.legs[1][0]: 0}  # second leg doesn't fill
+    asyncio.run(bot.step())
+    o = bot.log.rows("open")[0]
+    assert len(o["legs"]) == 1 and "only part" in o["note"]
+
+
+def test_dollar_cap(tmp_path: Path) -> None:
+    bot, _, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+        dollars=10.0,
+    )
+    asyncio.run(bot.step())
+    o = bot.log.rows("open")[0]
+    assert o["cost_cents"] <= 1000 and o["legs"][0]["n"] == 14
+
+
+def test_restart_remembers(tmp_path: Path) -> None:
+    bot, _, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+    )
+    asyncio.run(bot.step())
+    bot2, _, http2, _ = make(tmp_path, {"pick": "none"})
+    asyncio.run(bot2.step())
+    assert http2.prompts == [] and len(bot2.open) == 1
+
+
+def test_settings_from_start_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AIBOT_CONTRACTS", "20")
+    monkeypatch.setenv("AIBOT_DOLLARS", "150")
+    monkeypatch.setenv("AIBOT_MODEL", "claude-sonnet-5-5")
+    s = Settings.from_env()
+    assert (s.contracts, s.dollars, s.model) == (20, 150.0, "claude-sonnet-5-5")
+
+
+def test_parse_is_forgiving() -> None:
+    d = parse(
+        'Sure! {"expect_f": "74.2", "confidence": 120, "pick": "B9", "reasoning": "r"}', {"B1"}
+    )
+    assert d["pick"] == "none" and d["confidence"] == 100 and d["expect_f"] == 74.2
+    with pytest.raises(ValueError):
+        parse("no json here", {"B1"})
+
+
+def test_live_needs_both_switches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    from kalshi_bot.aibot import __main__ as m
+
+    monkeypatch.setattr(sys, "argv", ["x", "--live"])
+    monkeypatch.setenv("KALSHI_DRY_RUN", "true")
+    with pytest.raises(SystemExit):
+        m.main()
+
+
+def test_dashboard(tmp_path: Path) -> None:
+    import re
+
+    from kalshi_bot.aibot import web
+
+    bot, _, _, _ = make(
+        tmp_path,
+        {
+            "expect_f": 74.0,
+            "confidence": 85,
+            "pick": pick_id("73 or above", "yes"),
+            "reasoning": "x",
+        },
+    )
+    asyncio.run(bot.step())
+    d = web.data(bot)
+    assert d["board"]["open"] == 1 and d["status"]["mode"] == "paper"
+    json.dumps(d, default=str)
+    assert web.to_csv(bot.log.rows()).startswith(b"t,type")
+    js = re.search(r"<script>(.*)</script>", web.PAGE, re.S).group(1)  # type: ignore[union-attr]
+    (tmp_path / "p.js").write_text(js)

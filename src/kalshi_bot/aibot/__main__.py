@@ -1,0 +1,46 @@
+"""Start the AI bot.
+
+Paper:  python -m kalshi_bot.aibot
+Live:   env KALSHI_DRY_RUN=false python -m kalshi_bot.aibot --live
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from kalshi_bot.aibot.bot import AIBot
+from kalshi_bot.aibot.core import Log, Settings
+from kalshi_bot.aibot.web import serve
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    from kalshi_bot.config import load_settings
+    from kalshi_bot.exchange.client import KalshiClient
+
+    settings = load_settings()
+    want_live = "--live" in sys.argv
+    if want_live and settings.dry_run:
+        print(
+            "Refusing live: add KALSHI_DRY_RUN=false to the start command as well as --live.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    s = Settings.from_env()
+
+    async def run() -> None:
+        async with KalshiClient.from_settings(settings) as client:
+            bot = AIBot(client, s, Log(s.path()), live=want_live)
+            logging.getLogger("kalshi_bot.aibot").warning("AI bot starting: %s", bot.mode.upper())
+            serve(bot)
+            await bot.run()
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    main()

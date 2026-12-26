@@ -1,0 +1,254 @@
+"""AI bot: settings, log, and what Claude gets to see and pick from."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field, fields
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from kalshi_bot.exchange.models import Market, Side
+from kalshi_bot.weather.fees import fee_cents
+from kalshi_bot.weather.markets import HOURLY_INDEX_IDS
+
+# Kalshi hourly temperature series -> (city, Kalshi index ids, time zone, lat, lon)
+CITIES: dict[str, tuple[str, list[str], str, float, float]] = {
+    "KXTEMPNYCHS": ("NYC", HOURLY_INDEX_IDS["KXTEMPNYCHS"], "America/New_York", 40.74, -73.94),
+    "KXTEMPCHIHS": ("Chicago", HOURLY_INDEX_IDS["KXTEMPCHIHS"], "America/Chicago", 41.88, -87.80),
+    "KXTEMPMIAH": ("Miami", HOURLY_INDEX_IDS["KXTEMPMIAH"], "America/New_York", 25.85, -80.25),
+    "KXTEMPLAXHS": ("LA", HOURLY_INDEX_IDS["KXTEMPLAXHS"], "America/Los_Angeles", 33.95, -118.40),
+}
+
+
+@dataclass
+class Settings:
+    """All from the start command / Railway variables (AIBOT_...)."""
+
+    model: str = "claude-opus-5-5"
+    budget_cents: int = 300  # most to spend on Claude a day
+    min_minutes: float = 25.0  # ask Claude from this many minutes before close...
+    max_minutes: float = 40.0  # ...to this many
+    contracts: int = 50  # contracts a bet
+    dollars: float = 0.0  # most dollars a bet (0 = by contracts)
+    loop_seconds: float = 30.0
+    fee_rate: float = 0.07
+    data_dir: str = ""
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        s = cls()
+        for f in fields(cls):
+            raw = os.getenv(f"AIBOT_{f.name.upper()}")
+            if raw is None or raw == "":
+                continue
+            cur = getattr(s, f.name)
+            setattr(s, f.name, type(cur)(raw))
+        return s
+
+    def path(self) -> Path:
+        if self.data_dir:
+            return Path(self.data_dir)
+        vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
+        return Path(vol) / "aibot" if vol else Path("./data/aibot")
+
+
+class Log:
+    """One JSON line per event in aibot.jsonl."""
+
+    def __init__(self, folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        self.file = folder / "aibot.jsonl"
+
+    def write(self, row_type: str, /, **f: Any) -> dict[str, Any]:
+        row = {"t": datetime.now(UTC).isoformat(timespec="seconds"), "type": row_type, **f}
+        with self.file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, default=str) + "\n")
+        return row
+
+    def rows(self, row_type: str | None = None) -> list[dict[str, Any]]:
+        if not self.file.exists():
+            return []
+        out = []
+        for line in self.file.read_text(encoding="utf-8").splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if row_type is None or r.get("type") == row_type:
+                out.append(r)
+        return out
+
+
+# -- prices -------------------------------------------------------------------------------
+def yes_ask(m: Market) -> int:
+    v = m.yes_ask
+    return int(v) if v and 0 < v < 100 else 0
+
+
+def no_ask(m: Market) -> int:
+    v = m.no_ask
+    if v and 0 < v < 100:
+        return int(v)
+    b = m.yes_bid
+    return 100 - int(b) if b and 0 < b < 100 else 0
+
+
+def ladder(ms: list[Market]) -> list[tuple[float, Market]]:
+    """'X or above' markets, lowest level first."""
+    out = [
+        (float(m.floor_strike), m)
+        for m in ms
+        if m.strike_type in ("greater", "greater_or_equal") and m.floor_strike is not None
+    ]
+    return sorted(out, key=lambda x: x[0])
+
+
+def level(v: float) -> str:
+    return f"{v + 0.01:.0f}"
+
+
+@dataclass
+class Bet:
+    id: str
+    kind: str  # "single" / "pair"
+    legs: list[tuple[str, Side, int, str]]  # (ticker, side, ask cents, label)
+    wins_if: str
+    cost: float = 0.0  # cents a contract, fees in
+
+    def text(self) -> str:
+        legs = " + ".join(f"{s.value.upper()} {lab} @{p}c" for _, s, p, lab in self.legs)
+        return (
+            f"{self.id}: {legs} -> costs {self.cost:.1f}c, pays 100c if {self.wins_if} "
+            f"(win {100 - self.cost:+.1f}c / lose {-self.cost:.1f}c)"
+        )
+
+
+def bets(
+    ms: list[Market], around: float | None, n: int, rate: float, span: float = 4.0, most: int = 24
+) -> list[Bet]:
+    """What Claude can pick from: single sides and insured pairs near the reading."""
+    lad = [(v, m) for v, m in ladder(ms) if around is None or abs(v - around) <= span]
+    out: list[Bet] = []
+    for v, m in lad:
+        lab = f"{level(v)} or above"
+        if p := yes_ask(m):
+            out.append(
+                Bet("", "single", [(m.ticker, Side.YES, p, lab)], f"it's {level(v)}F or more")
+            )
+        if p := no_ask(m):
+            out.append(Bet("", "single", [(m.ticker, Side.NO, p, lab)], f"it's under {level(v)}F"))
+    for i, (lo, mlo) in enumerate(lad):
+        for hi, mhi in lad[i + 1 : i + 3]:
+            y, no = yes_ask(mhi), no_ask(mlo)
+            if y and no:
+                out.append(
+                    Bet(
+                        "",
+                        "pair",
+                        [
+                            (mhi.ticker, Side.YES, y, f"{level(hi)} or above"),
+                            (mlo.ticker, Side.NO, no, f"{level(lo)} or above"),
+                        ],
+                        f"it's NOT between {level(lo)}F and {level(hi)}F",
+                    )
+                )
+    for b in out:
+        b.cost = sum(p * n + fee_cents(p, n, rate) for _, _, p, _ in b.legs) / n
+    out = [b for b in out if b.cost < 99.5][:most]
+    for i, b in enumerate(out, 1):
+        b.id = f"B{i}"
+    return out
+
+
+# -- what Claude sees ---------------------------------------------------------------------
+SYSTEM = """You trade Kalshi's hourly temperature markets for one person, with real money.
+Think like a careful human trader checking the live reading and a weather app: where will the
+temperature be at the reading time, and how sure are you?
+
+How these markets work:
+- Each market settles on Kalshi's temperature index (a blend of nearby airport stations) at the
+  reading time. The index Kalshi shows is about 5 minutes old.
+- "X or above" YES pays $1 if the index at the reading is X or more, else $0. NO pays the opposite.
+- A pair (YES on a higher level + NO on a lower level) pays $1 unless the reading lands in the
+  gap between the two levels; then both lose.
+- Costs shown already include Kalshi's fee.
+
+What matters:
+- Being right. A bet only pays if the temperature does what you expect.
+- Price. Paying 95c to win 5c is rarely worth it; one miss wipes out many wins.
+- Time of day and sky: morning warm-up, afternoon peak, evening cool-down, clouds, fronts.
+- If it's too close to call, pick "none". Skipping is a good answer.
+
+Reply with ONLY this JSON:
+{"expect_f": <where the index will be at the reading, one decimal>,
+ "confidence": <0-100, how sure you are your pick wins>,
+ "pick": "<one bet id from the list, or none>",
+ "reasoning": "<2-4 plain sentences, like you'd explain to a friend>"}"""
+
+
+@dataclass
+class Picture:
+    city: str
+    tz: str
+    now: datetime
+    close: datetime
+    reading: datetime
+    index: list[tuple[datetime, float]] = field(default_factory=list)  # Kalshi index, oldest first
+    forecast: list[tuple[datetime, float, str]] = field(default_factory=list)  # NWS hourly
+
+
+def local(t: datetime, tz: str) -> str:
+    from zoneinfo import ZoneInfo
+
+    return t.astimezone(ZoneInfo(tz)).strftime("%-I:%M %p")
+
+
+def prompt(pic: Picture, ms: list[Market], choices: list[Bet]) -> str:
+    mins = (pic.close - pic.now).total_seconds() / 60
+    out = [
+        f"City: {pic.city}. Now {local(pic.now, pic.tz)} local. Market closes in {mins:.0f} min; "
+        f"the reading is at {local(pic.reading, pic.tz)}."
+    ]
+    if pic.index:
+        t, v = pic.index[-1]
+        age = (pic.now - t).total_seconds() / 60
+        out.append(f"Kalshi index now: {v:.2f}F (that number is {age:.0f} min old).")
+        pts = [p for p in pic.index if (pic.now - p[0]).total_seconds() <= 3 * 3600]
+        step = max(1, len(pts) // 18)
+        out.append(
+            "Index, last 3 hours: "
+            + ", ".join(f"{local(t, pic.tz)} {v:.1f}" for t, v in pts[::step])
+        )
+    if pic.forecast:
+        out.append(
+            "Weather service hourly forecast: "
+            + ", ".join(f"{local(t, pic.tz)} {v:.0f}F {s}" for t, v, s in pic.forecast)
+        )
+    out.append("Market prices (YES ask / NO ask, cents):")
+    for v, m in ladder(ms):
+        out.append(f"  {level(v)} or above: YES {yes_ask(m) or '-'} / NO {no_ask(m) or '-'}")
+    out.append("Bets you can pick (or none):")
+    out += [f"  {b.text()}" for b in choices]
+    return "\n".join(out)
+
+
+def parse(text: str, ids: set[str]) -> dict[str, Any]:
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError(f"no JSON in reply: {text[:120]}")
+    data: dict[str, Any] = json.loads(m.group(0))
+    pick = str(data.get("pick") or "none").strip()
+    data["pick"] = pick if pick in ids else "none"
+    try:
+        data["confidence"] = max(0, min(100, int(float(data.get("confidence") or 0))))
+    except (TypeError, ValueError):
+        data["confidence"] = 0
+    data["reasoning"] = str(data.get("reasoning") or "")[:900]
+    try:
+        data["expect_f"] = round(float(data.get("expect_f") or "x"), 1)
+    except (TypeError, ValueError):
+        data["expect_f"] = None
+    return data
