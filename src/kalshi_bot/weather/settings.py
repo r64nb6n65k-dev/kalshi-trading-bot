@@ -274,7 +274,7 @@ class WeatherSettings(BaseModel):
         "hedge_max_market_against.",
     )
     hedge_take_profit: float = Field(
-        default=0.80, ge=0, le=1, description="Sell every leg we can once selling now locks in "
+        default=0.0, ge=0, le=1, description="Sell every leg we can once selling now locks in "
         "this share of the bet's most possible profit (0 = off, hold to settlement).",
     )
     hedge_pair_skip_series: list[str] = Field(

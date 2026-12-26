@@ -1033,6 +1033,7 @@ def test_take_profit_sells_near_max(tmp_path: Path,
     # Pair cost $29.90 for 50, pays $50 at least -> most it can make $20.10.
     eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(90)},
                      payout_min=5000)
+    eng.ws.hedge_take_profit = 0.8
     asyncio.run(eng.hedge.cycle(NoHttp()))  # NO at 90c locks $14.68 = 73%: hold
     assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
     eng.client.get_orderbook = _books_async({B: _bid(95)}, eng)  # 95c locks $17.43 = 87%: sell
@@ -1049,7 +1050,9 @@ def test_take_profit_sells_near_max(tmp_path: Path,
 def test_take_profit_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(95)},
                      payout_min=5000)
-    eng.ws.hedge_take_profit = 0.0
+    from kalshi_bot.weather.settings import WeatherSettings
+
+    assert WeatherSettings().hedge_take_profit == 0.0  # off by default: replay said hold
     eng.ws.hedge_sell_at = 0
     asyncio.run(eng.hedge.cycle(NoHttp()))
     assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
@@ -1059,6 +1062,7 @@ def test_take_profit_live_order_at_the_bid(tmp_path: Path, monkeypatch: pytest.M
     eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(95)}, mode="live",
                      payout_min=5000)  # fmt: skip
     _go_live(eng)
+    eng.ws.hedge_take_profit = 0.8
     asyncio.run(eng.hedge.cycle(NoHttp()))
     sells = [o for o in eng.orders if o[0] == "sell"]
     assert sells and sells[0][1:5] == (B, "no", 50, 95)
