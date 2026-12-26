@@ -362,6 +362,10 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
 
 
 
+def _phi(z: float) -> float:
+    return 0.5 * (1 + math.erf(z / math.sqrt(2)))
+
+
 def _strike(m: Market) -> float | None:
     v = m.floor_strike if m.floor_strike is not None else m.cap_strike
     return float(v) if v is not None else None
@@ -546,12 +550,14 @@ class HedgeScanner:
         self._rebuilt = False
         self.readings: dict[str, float] = {}  # hourly event -> live reading used for its odds
         self.forecasts: dict[str, float] = {}  # hourly event -> where we think it ends (mu)
+        self.sigmas: dict[str, float] = {}  # hourly event -> how unsure (sigma)
         self.ex_idx: dict[str, int | None] = {}  # ticker -> exchange_index (for real orders)
         self.why: dict[str, str] = {}  # hourly event -> what the odds saw / why it was skipped
         self.look_at: dict[str, tuple[str, datetime]] = {}  # event -> (last logged line, when)
         self._live_ids: set[str] = set()
         # position id -> ticker -> [contracts sold early, cents received after fee]
         self.sold: dict[str, dict[str, list[int]]] = {}
+        self._watched: dict[str, int] = {}  # smart exit 'watch': last logged sale value
 
     def _rebuild(self) -> None:
         self._rebuilt = True
@@ -584,6 +590,10 @@ class HedgeScanner:
             await self._take_profit()
         except Exception:  # noqa: BLE001
             logger.exception("hedge: take-profit failed")
+        try:
+            await self._smart_exit(now)
+        except Exception:  # noqa: BLE001
+            logger.exception("hedge: smart exit failed")
         try:
             await self._sell_high()
         except Exception:  # noqa: BLE001
@@ -803,10 +813,20 @@ class HedgeScanner:
                         cap = e.ws.hedge_trend_max_per_hour
                         slope = max(-cap, min(cap, slope))
                         warm = ""
-                        if self._morning(now) and 0 <= slope < e.ws.hedge_morning_rate_f:
-                            # Sunrise warm-up: a flat pre-dawn stretch makes the line run
-                            # cold, so assume at least this much warming (not for cooling).
-                            slope, warm = e.ws.hedge_morning_rate_f, " (morning warm-up)"
+                        if self._morning(now):
+                            # Sunrise warm-up: a flat pre-dawn stretch makes the line run cold.
+                            nws_rate = None
+                            if e.ws.hedge_morning_nws and grid is not None:
+                                a, b = grid.temp_at(now), grid.temp_at(target)
+                                if a is not None and b is not None and lead_h > 0:
+                                    nws_rate = (b - a) / lead_h
+                            floor = e.ws.hedge_morning_rate_f if slope >= 0 else slope
+                            if nws_rate is not None and nws_rate > max(slope, floor):
+                                # NWS sees a faster warm-up for this city today: go with it
+                                slope = min(cap, nws_rate)
+                                warm = f" (NWS warm-up {nws_rate:+.1f}F/hr)"
+                            elif slope < floor:
+                                slope, warm = floor, " (morning warm-up)"
                         mu = now_t + slope * lead_h
                         sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h) + 0.5 * abs(slope) * lead_h
                         src = (f"now {now_t:.1f}F, moving {slope:+.1f}F/hr{warm}, "
@@ -831,6 +851,7 @@ class HedgeScanner:
                 return {}, ""
             probs = {m.ticker: p for m in ms if (p := threshold_prob(m, mu, sigma)) is not None}
             self.forecasts[et] = mu
+            self.sigmas[et] = sigma
             self.why[et] = src + ("" if lead_h <= 2 else f" (reading {lead_h:.1f} h away)")
             return probs, src
         if not e.ws.hedge_wx_daily:
@@ -1229,6 +1250,81 @@ class HedgeScanner:
             self.open.pop(pid, None)
             self.closed.add((str(r.get("event")), "5"))
             logger.warning("HEDGE CLOSE %s -> %+dc (%s)", pid, pnl, why)
+
+    async def _smart_exit(self, now: datetime) -> None:
+        """Hourly pairs we hold: every cycle, re-forecast with the latest reading and
+        trend, blend that with what the market's prices say, and compare what the bet
+        is worth if we hold it with what we'd get selling now. Sell only if selling is
+        worth more (by hedge_exit_margin_cents). 'watch' logs the decision, no orders."""
+        from kalshi_bot.weather.markets import HOURLY
+
+        ws = self.e.ws
+        if ws.hedge_exit not in ("watch", "on"):
+            return
+        for pid, row in list(self.open.items()):
+            et = str(row.get("event") or "")
+            legs = json.loads(str(row.get("legs") or "[]"))
+            if row.get("rule") != "4" or len(legs) != 2 or et.split("-")[0].upper() not in HOURLY:
+                continue
+            n = int(row.get("n") or 0)
+            if n < 1 or any(v[0] for v in self.sold.get(pid, {}).values()):
+                continue  # partly sold already
+            try:
+                ms = [await self.e.client.get_market(str(lg["ticker"])) for lg in legs]
+            except Exception:  # noqa: BLE001
+                continue
+            if any(str(m.status or "").lower() not in ("open", "active", "") for m in ms):
+                continue  # closed: nothing left to decide
+            await self._weather_probs({"series_ticker": et.split("-")[0]}, et, ms, now)
+            mu, sigma = self.forecasts.get(et), self.sigmas.get(et)
+            strikes = [m.floor_strike for m in ms]
+            if mu is None or not sigma or None in strikes:
+                continue
+            lo, hi = min(strikes), max(strikes)  # type: ignore[type-var]
+            ours = max(0.0, _phi((hi - mu) / sigma) - _phi((lo - mu) / sigma))
+            bids = []
+            for lg in legs:
+                try:
+                    book = await self.e.client.get_orderbook(str(lg["ticker"]))
+                    q = book_quotes(book, Side(lg["side"]))
+                except Exception:  # noqa: BLE001
+                    q = None
+                bids.append((int(q[2]), int(q[3])) if q and q[2] else (0, 0))
+            market = max(0.0, 1 - (sum(b for b, _ in bids) + 2) / 100)  # ~mid, 1c spread a leg
+            w = ws.hedge_exit_model_weight
+            p_lose = w * ours + (1 - w) * market
+            hold = (1 - p_lose) * 100 * n
+            sell = sum(b * n - fee_cents(b, n, ws.fee_rate) for b, _ in bids if b > 0)
+            cost = int(row.get("cost_cents") or 0)
+            if sell <= hold + ws.hedge_exit_margin_cents * n:
+                continue
+            note = (f"smart exit: forecast ~{mu:.1f}F, loses if {lo + 0.01:.0f}-{hi + 0.01:.0f}F: "
+                    f"we say {ours:.0%}, market {market:.0%} -> worth ${hold / 100:.2f} held, "
+                    f"${sell / 100:.2f} sold now ({(sell - cost) / 100:+.2f} vs cost)")  # fmt: skip
+            if ws.hedge_exit == "watch":
+                if self._watched.get(pid) != round(sell / 100):
+                    self._watched[pid] = round(sell / 100)
+                    self.e.datalog.write("hedge", id=pid, kind="exit_watch", event=et, n=n,
+                                         payout=sell, note="would sell now · " + note)  # fmt: skip
+                continue
+            for lg, (bid, _) in zip(legs, bids, strict=True):
+                if bid < 1:
+                    continue
+                t, side = str(lg["ticker"]), Side(lg["side"])
+                if row.get("mode") == "live":
+                    k, price = await self._order(t, side, Action.SELL, n, bid)
+                else:
+                    k, price = n, bid
+                if k < 1:
+                    continue
+                net = k * price - fee_cents(price, k, ws.fee_rate)
+                got = self.sold.setdefault(pid, {}).setdefault(t, [0, 0])
+                got[0] += k
+                got[1] += net
+                self.e.datalog.write("hedge", id=pid, kind="sell", mode=row.get("mode"),
+                                     rule=row.get("rule"), event=et, ticker=t, side=side.value,
+                                     n=k, price=price, payout=net, note=note)  # fmt: skip
+                logger.warning("HEDGE SMART EXIT %s %s x%d @%dc", pid, t, k, price)
 
     async def _take_profit(self) -> None:
         """Rule-4 bets: once selling what we hold right now (at the bids, after fees)

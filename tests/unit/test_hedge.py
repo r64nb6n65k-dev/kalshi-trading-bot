@@ -983,7 +983,7 @@ def test_morning_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def _hourly_probs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trend: list[float],
-                  when: Any) -> str:  # fmt: skip
+                  when: Any, grid: Any = None) -> str:  # fmt: skip
     from kalshi_bot.weather.markets import HOURLY
 
     series = next(iter(HOURLY))
@@ -998,8 +998,8 @@ def _hourly_probs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trend: list[f
     async def hourly_index(s: str, now: Any) -> tuple[float, float]:
         return (trend[-1], 3.0)
 
-    async def nws_grid(place: Any) -> None:
-        return None
+    async def nws_grid(place: Any) -> Any:
+        return grid
 
     eng.hourly_index, eng.nws_grid, eng.obs_icao = hourly_index, nws_grid, _readings(trend)
     _, src = asyncio.run(eng.hedge._weather_probs(ev, f"{series}-X", [M(x) for x in ms], when))
@@ -1066,3 +1066,79 @@ def test_take_profit_live_order_at_the_bid(tmp_path: Path, monkeypatch: pytest.M
     asyncio.run(eng.hedge.cycle(NoHttp()))
     sells = [o for o in eng.orders if o[0] == "sell"]
     assert sells and sells[0][1:5] == (B, "no", 50, 95)
+
+
+class Grid:  # NWS hourly forecast: warms `rate` F an hour from `at`
+    def __init__(self, at: Any, rate: float) -> None:
+        self.at, self.rate = at, rate
+
+    def temp_at(self, t: Any) -> float:
+        return 70.0 + self.rate * (t - self.at).total_seconds() / 3600
+
+
+def test_morning_uses_nws_warm_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    morning = NOW - timedelta(hours=6)
+    src = _hourly_probs(tmp_path, monkeypatch, [71.0, 71.0, 71.0], morning, Grid(morning, 3.0))
+    assert "moving +3.0F/hr (NWS warm-up +3.0F/hr)" in src  # NWS sees a fast warm-up today
+    slow = Grid(morning, 0.2)
+    src = _hourly_probs(tmp_path / "b", monkeypatch, [71.0, 71.0, 71.0], morning, slow)
+    assert "(morning warm-up)" in src  # NWS slower than the floor: floor
+    src = _hourly_probs(tmp_path / "c", monkeypatch, [71.0, 71.0, 71.0], NOW, Grid(NOW, 3.0))
+    assert "warm-up" not in src  # afternoon: unchanged
+
+
+def _exit_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reading: float,
+                bid_yes: int, bid_no: int) -> Any:  # fmt: skip
+    """Held Miami pair YES 60+ / NO 59+ (loses only at 59.xx), reading 40 min away."""
+    close = (NOW + timedelta(minutes=40)).replace(minute=55, second=0, microsecond=0)
+    ya, yb = {"yes": [[bid_yes, 100]], "no": []}, {"yes": [], "no": [[bid_no, 100]]}
+    eng = _held_pair(tmp_path, monkeypatch, {A: ya, B: yb}, payout_min=5000)
+    eng.ws.hedge_sell_at = 0
+    ev = "KXTEMPMIAH-26DEC2510"
+    mkts = {A: M(mk(A, "greater", 59.99, None, 50, 48, ev=ev, label="60° or above")),
+            B: M(mk(B, "greater", 58.99, None, 50, 48, ev=ev, label="59° or above"))}
+    for m in mkts.values():
+        m.close_time, m.status = close.isoformat(), "active"
+
+    async def get_market(t: str) -> Any:
+        return mkts[t]
+
+    async def hourly_index(s: str, now: Any) -> tuple[float, float]:
+        return (reading, 3.0)
+
+    async def nws_grid(place: Any) -> None:
+        return None
+
+    eng.client.get_market = get_market
+    eng.hourly_index, eng.nws_grid, eng.obs_icao = hourly_index, nws_grid, _readings([reading] * 3)
+    eng.hedge._rebuild()
+    eng.ws.hedge_exit_model_weight = 0.6  # lean on our forecast so the test can see it act
+    return eng
+
+
+def test_smart_exit_watch_logs_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reading sits at 59.5F, right in the hole; the market still bids YES 60+ at 92c.
+    eng = _exit_setup(tmp_path, monkeypatch, 59.5, 92, 1)
+    asyncio.run(eng.hedge._smart_exit(NOW))
+    w = [r for r in eng.datalog.rows("hedge") if r["kind"] == "exit_watch"]
+    assert len(w) == 1 and "would sell now" in w[0]["note"] and "loses if 59-60F" in w[0]["note"]
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+    asyncio.run(eng.hedge._smart_exit(NOW))
+    watched = [r for r in eng.datalog.rows("hedge") if r["kind"] == "exit_watch"]
+    assert len(watched) == 1  # no repeats
+
+
+def test_smart_exit_holds_a_clear_winner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _exit_setup(tmp_path, monkeypatch, 62.0, 92, 1)  # 2F above the hole: a lock, hold it
+    eng.ws.hedge_exit = "on"
+    asyncio.run(eng.hedge._smart_exit(NOW))
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] in ("sell", "exit_watch")]
+
+
+def test_smart_exit_on_sells(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _exit_setup(tmp_path, monkeypatch, 59.5, 92, 1)
+    eng.ws.hedge_exit = "on"
+    asyncio.run(eng.hedge._smart_exit(NOW))
+    s = [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+    assert [(r["ticker"], r["price"], r["n"]) for r in s] == [(A, 92, 50), (B, 1, 50)]
+    assert "smart exit" in s[0]["note"]

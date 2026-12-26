@@ -273,6 +273,23 @@ class WeatherSettings(BaseModel):
         "losing zone above this (the market sees the warm-up). Rest of the day: "
         "hedge_max_market_against.",
     )
+    hedge_morning_nws: bool = Field(
+        default=True, description="Morning: when the NWS hourly forecast says it warms faster "
+        "than the trend shows, use the NWS warm-up rate (that day, that city).",
+    )
+    hedge_exit: str = Field(
+        default="watch", description="Smart exit for hourly pairs we hold. Every cycle: "
+        "re-forecast with the latest reading, blend with the market, and compare holding vs selling now. "
+        "'watch' = log what it would do (no orders), 'on' = actually sell, 'off' = nothing.",
+    )
+    hedge_exit_model_weight: float = Field(
+        default=0.2, ge=0, le=1, description="Smart exit: weight on our forecast vs the market's "
+        "prices (the market knows the latest station reports).",
+    )
+    hedge_exit_margin_cents: float = Field(
+        default=2.0, ge=0, description="Smart exit: sell only if selling beats holding by this "
+        "many cents a contract.",
+    )
     hedge_take_profit: float = Field(
         default=0.0, ge=0, le=1, description="Sell every leg we can once selling now locks in "
         "this share of the bet's most possible profit (0 = off, hold to settlement).",
