@@ -867,12 +867,14 @@ A, B = "KXTEMPMIAH-26DEC2510-T59.99", "KXTEMPMIAH-26DEC2510-T58.99"  # this morn
 
 
 def _held_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, books: dict[str, Any],
-               mode: str = "paper") -> Any:  # fmt: skip
+               mode: str = "paper", payout_min: int | None = None) -> Any:  # fmt: skip
     eng = _setup(tmp_path, monkeypatch, [], books)
     legs = [{"ticker": A, "side": "yes", "price": 1, "label": "YES 60° or above"},
             {"ticker": B, "side": "no", "price": 57, "label": "NO 59° or above"}]
     row = {"id": "p1", "kind": "open", "mode": mode, "rule": "4", "event": "KXTEMPMIAH-26DEC2510",
            "n": 50, "cost_cents": 2990, "legs": json.dumps(legs)}
+    if payout_min is not None:
+        row["payout_min"] = payout_min
     eng.datalog.write("hedge", **row)
     return eng
 
@@ -965,3 +967,98 @@ def test_pair_with_forecast_in_zone_is_skipped() -> None:
     assert found == []
     assert "inside the losing zone" in log[0]["fail"]
     assert hedge.odds_ideas("EV", "C", [lo, hi], probs, Ws(), singles=False)  # old way: taken
+
+
+# -- morning warm-up rules + take profit --------------------------------------------------
+def test_morning_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime, timezone
+
+    eng = _setup(tmp_path, monkeypatch, [], {})
+    at = lambda h: datetime(2026, 12, 26, h, 0, tzinfo=timezone.utc)  # noqa: E731
+    assert eng.hedge._morning(at(13))  # 7am Central
+    assert eng.hedge._morning(at(17)) and not eng.hedge._morning(at(18))  # 11am yes, noon no
+    assert not eng.hedge._morning(NOW)  # 12:37pm Central
+    eng.ws.hedge_morning_end_hour = 0
+    assert not eng.hedge._morning(at(13))
+
+
+def _hourly_probs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trend: list[float],
+                  when: Any) -> str:  # fmt: skip
+    from kalshi_bot.weather.markets import HOURLY
+
+    series = next(iter(HOURLY))
+    close = (when + timedelta(minutes=40)).replace(minute=55, second=0, microsecond=0)
+    ms = [mk(f"{series}-X-T{v}", "greater", v, None, ya, ya - 2, ev=f"{series}-X",
+             label=f"{v}° or above") for v, ya in ((70, 97), (72, 60), (74, 40))]  # fmt: skip
+    for x in ms:
+        x["close_time"] = close.isoformat()
+    ev = {"event_ticker": f"{series}-X", "series_ticker": series, "markets": ms}
+    eng = _setup(tmp_path, monkeypatch, [ev], _books_from(ms))
+
+    async def hourly_index(s: str, now: Any) -> tuple[float, float]:
+        return (trend[-1], 3.0)
+
+    async def nws_grid(place: Any) -> None:
+        return None
+
+    eng.hourly_index, eng.nws_grid, eng.obs_icao = hourly_index, nws_grid, _readings(trend)
+    _, src = asyncio.run(eng.hedge._weather_probs(ev, f"{series}-X", [M(x) for x in ms], when))
+    return src
+
+
+def test_morning_warm_up_floor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    morning = NOW - timedelta(hours=6)  # 6:37am Central
+    src = _hourly_probs(tmp_path, monkeypatch, [71.0, 71.0, 71.0], morning)
+    assert "moving +1.0F/hr (morning warm-up)" in src  # flat pre-dawn line: assume +1F/hr
+    src = _hourly_probs(tmp_path / "b", monkeypatch, [71.0, 71.0, 71.0], NOW)
+    assert "warm-up" not in src  # afternoon: as before
+    src = _hourly_probs(tmp_path / "c", monkeypatch, [74.0, 73.0, 72.0, 71.0], morning)
+    assert "warm-up" not in src  # a cooling morning (front) is left alone
+
+
+def test_morning_market_check() -> None:
+    # This morning's Miami pair: YES 60+ @48c + NO 59+ @15c -> the market put the hole at 37%.
+    lo = M(mk("T58.99", "greater", 58.99, None, 86, 85, label="59° or above"))
+    hi = M(mk("T59.99", "greater", 59.99, None, 48, 46, label="60° or above"))
+    probs = {"T58.99": 0.70, "T59.99": 0.61}  # our odds: 9% hole
+    log: list[dict[str, Any]] = []
+    assert hedge.odds_ideas("EV", "C", [lo, hi], probs, Ws(), singles=False)  # afternoon: taken
+    found = hedge.odds_ideas("EV", "C", [lo, hi], probs, Ws(), singles=False, max_against=0.30,
+                             log=log)  # fmt: skip
+    assert found == [] and "market 37% sure we lose" in log[0]["fail"]
+
+
+def test_take_profit_sells_near_max(tmp_path: Path,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    # Pair cost $29.90 for 50, pays $50 at least -> most it can make $20.10.
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(90)},
+                     payout_min=5000)
+    asyncio.run(eng.hedge.cycle(NoHttp()))  # NO at 90c locks $14.68 = 73%: hold
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+    eng.client.get_orderbook = _books_async({B: _bid(95)}, eng)  # 95c locks $17.43 = 87%: sell
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    s = [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+    assert len(s) == 1 and (s[0]["ticker"], s[0]["n"], s[0]["price"]) == (B, 50, 95)
+    assert "take profit" in s[0]["note"]
+    eng.results = {A: "no", B: "yes"}  # it flipped into the hole after we sold: still +
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    st = next(r for r in eng.datalog.rows("hedge") if r["kind"] == "settle")
+    assert st["pnl"] == 50 * 95 - fee_cents(95, 50) - 2990
+
+
+def test_take_profit_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(95)},
+                     payout_min=5000)
+    eng.ws.hedge_take_profit = 0.0
+    eng.ws.hedge_sell_at = 0
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    assert not [r for r in eng.datalog.rows("hedge") if r["kind"] == "sell"]
+
+
+def test_take_profit_live_order_at_the_bid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    eng = _held_pair(tmp_path, monkeypatch, {A: {"yes": [], "no": []}, B: _bid(95)}, mode="live",
+                     payout_min=5000)  # fmt: skip
+    _go_live(eng)
+    asyncio.run(eng.hedge.cycle(NoHttp()))
+    sells = [o for o in eng.orders if o[0] == "sell"]
+    assert sells and sells[0][1:5] == (B, "no", 50, 95)

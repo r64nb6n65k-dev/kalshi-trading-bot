@@ -260,6 +260,23 @@ class WeatherSettings(BaseModel):
                                        "this hour (Central).")  # fmt: skip
     hedge_pair_end_hour: int = Field(default=20, ge=0, le=24, description="Hourly pairs: until "
                                      "this hour (Central).")  # fmt: skip
+    hedge_morning_end_hour: int = Field(
+        default=12, ge=0, le=24, description="Hourly pairs: 'morning' runs from "
+        "hedge_pair_start_hour until this hour (Central). 0 = no morning rules.",
+    )
+    hedge_morning_rate_f: float = Field(
+        default=1.0, ge=0, description="Morning warm-up: the hourly forecast assumes at least "
+        "this many F an hour of warming (0 = off). Cooling trends are left as they are.",
+    )
+    hedge_morning_max_market_against: float = Field(
+        default=0.30, ge=0, le=1, description="Morning: skip a pair when the market prices our "
+        "losing zone above this (the market sees the warm-up). Rest of the day: "
+        "hedge_max_market_against.",
+    )
+    hedge_take_profit: float = Field(
+        default=0.80, ge=0, le=1, description="Sell every leg we can once selling now locks in "
+        "this share of the bet's most possible profit (0 = off, hold to settlement).",
+    )
     hedge_pair_skip_series: list[str] = Field(
         default_factory=lambda: ["KXTEMPLAXHS"], description="Hourly pairs: skip these (LA)."
     )

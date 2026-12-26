@@ -279,7 +279,8 @@ def yes_now(m: Market, v: float) -> bool | None:
 def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws: Any,
                source: str = "", reading: float | None = None, pairs: bool = True,
                on_our_side: bool = False, log: list[dict[str, Any]] | None = None,
-               singles: bool = True, forecast: float | None = None) -> list[Idea]:  # fmt: skip
+               singles: bool = True, forecast: float | None = None,
+               max_against: float | None = None) -> list[Idea]:  # fmt: skip
     """Rule 4: bets that win most of the time, from our own odds for each market.
 
     * one side of one market (e.g. NO on a bracket: loses only if it lands inside it)
@@ -290,6 +291,7 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
     out: list[Idea] = []
     rate, k = ws.fee_rate, ws.sure_contracts
     tag = f" ({source})" if source else ""
+    against = ws.hedge_max_market_against if max_against is None else max_against
 
     def check(idea: Idea, p_lose: float) -> None:
         cost = idea.cost(k, rate) / k
@@ -297,8 +299,9 @@ def odds_ideas(ev: str, cat: str, ms: list[Market], probs: dict[str, float], ws:
         ev_c = (1 - p_lose) * win - p_lose * loss
         idea.p_hole = round(p_lose, 4)
         idea.extra = {"win": round(win, 2), "loss": round(loss, 2), "ev": round(ev_c, 2),
-                      "implied_hole": round(1 - sum(lg.price for lg in idea.legs) / 100, 3)}  # fmt: skip
-        if idea.extra["implied_hole"] > ws.hedge_max_market_against:
+                      "implied_hole": round(1 - sum(lg.price for lg in idea.legs) / 100, 3),
+                      "max_against": against}  # fmt: skip
+        if idea.extra["implied_hole"] > against:
             fail = f"market {idea.extra['implied_hole']:.0%} sure we lose"
         elif win <= 0:
             fail = "can't win after fees"
@@ -489,7 +492,8 @@ def buy_deeper(idea: Idea, ladders: list[list[tuple[int, int]]], ws: Any, max_n:
         win = idea.payout_min - c
         if (win <= 0 or c > ws.hedge_max_loss_x * win
                 or (1 - p) * win - p * c < ws.hedge_min_ev_cents
-                or 1 - sum(prices) / 100 > ws.hedge_max_market_against):
+                or 1 - sum(prices) / 100 > idea.extra.get("max_against",
+                                                          ws.hedge_max_market_against)):
             break
         take = min(left)
         if max_n:
@@ -577,6 +581,10 @@ class HedgeScanner:
             self._rebuild()
         await self._settle()
         try:
+            await self._take_profit()
+        except Exception:  # noqa: BLE001
+            logger.exception("hedge: take-profit failed")
+        try:
             await self._sell_high()
         except Exception:  # noqa: BLE001
             logger.exception("hedge: selling at %sc failed", ws.hedge_sell_at)
@@ -652,7 +660,9 @@ class HedgeScanner:
                 found = odds_ideas(et, cat, ms, probs, ws, source, reading=self.readings.get(et),
                                    pairs=pairs_ok, on_our_side=hourly and ws.hedge_single_on_our_side,
                                    log=log, singles=ws.hedge_singles,
-                                   forecast=self.forecasts.get(et) if hourly else None)  # fmt: skip
+                                   forecast=self.forecasts.get(et) if hourly else None,
+                                   max_against=ws.hedge_morning_max_market_against
+                                   if hourly and self._morning(now) else None)  # fmt: skip
                 if hourly:
                     head = self.why.get(et, source) + ("" if pairs_ok else " · pairs off (night or LA)")
                     head += "" if ws.hedge_singles else " · singles off"
@@ -713,6 +723,15 @@ class HedgeScanner:
         self.look_at[et] = (key, now)
         self.e.datalog.write("hedge_look", event=et, city=CITY.get(series, series), note=line[:600],
                              passed=passed, checked=len(log))  # fmt: skip
+
+    def _morning(self, now: datetime) -> bool:
+        """Hourly pairs' morning (Central): sunrise warm-up, when the trend runs cold."""
+        from zoneinfo import ZoneInfo
+
+        ws = self.e.ws
+        hour = now.astimezone(ZoneInfo("America/Chicago")).hour
+        start, end = ws.hedge_pair_start_hour, ws.hedge_morning_end_hour
+        return bool(end) and start <= hour < end
 
     def _pairs_ok(self, series: str, now: datetime) -> bool:
         """Hourly pairs: daytime only (Central time) and not in skipped cities."""
@@ -783,9 +802,15 @@ class HedgeScanner:
                         # the faster it's moving.
                         cap = e.ws.hedge_trend_max_per_hour
                         slope = max(-cap, min(cap, slope))
+                        warm = ""
+                        if self._morning(now) and 0 <= slope < e.ws.hedge_morning_rate_f:
+                            # Sunrise warm-up: a flat pre-dawn stretch makes the line run
+                            # cold, so assume at least this much warming (not for cooling).
+                            slope, warm = e.ws.hedge_morning_rate_f, " (morning warm-up)"
                         mu = now_t + slope * lead_h
                         sigma = min(hourly_sigma(lead_h), 0.6 + 1.0 * lead_h) + 0.5 * abs(slope) * lead_h
-                        src = (f"now {now_t:.1f}F, moving {slope:+.1f}F/hr, ~{mu:.1f}F at the reading")
+                        src = (f"now {now_t:.1f}F, moving {slope:+.1f}F/hr{warm}, "
+                               f"~{mu:.1f}F at the reading")
                     else:
                         change = 0.0
                         if grid is not None:
@@ -1204,6 +1229,61 @@ class HedgeScanner:
             self.open.pop(pid, None)
             self.closed.add((str(r.get("event")), "5"))
             logger.warning("HEDGE CLOSE %s -> %+dc (%s)", pid, pnl, why)
+
+    async def _take_profit(self) -> None:
+        """Rule-4 bets: once selling what we hold right now (at the bids, after fees)
+        locks in hedge_take_profit of the most the bet could make, sell it all instead
+        of riding to settlement and risking a late flip. Legs nobody bids for stay."""
+        ws = self.e.ws
+        if not ws.hedge_take_profit:
+            return
+        for pid, row in list(self.open.items()):
+            if row.get("rule") != "4":
+                continue
+            n, cost = int(row.get("n") or 0), int(row.get("cost_cents") or 0)
+            most = int(row.get("payout_min") or 0) - cost
+            if n < 1 or most <= 0:
+                continue
+            sold = self.sold.setdefault(pid, {})
+            value, plan = 0, []
+            for lg in json.loads(str(row.get("legs") or "[]")):
+                t, side = str(lg["ticker"]), Side(lg["side"])
+                got = sold.setdefault(t, [0, 0])
+                value += got[1]
+                left = n - got[0]
+                if left <= 0:
+                    continue
+                try:
+                    q = book_quotes(await self.e.client.get_orderbook(t), side)
+                except Exception:  # noqa: BLE001
+                    q = None
+                bid, bid_n = (int(q[2]), int(q[3])) if q and q[2] else (0, 0)
+                if bid < 1:
+                    continue
+                k = min(left, bid_n) if bid_n else left
+                value += k * bid - fee_cents(bid, k, ws.fee_rate)
+                plan.append((lg, t, side, left, bid, bid_n))
+            if not plan or value - cost < ws.hedge_take_profit * most:
+                continue
+            for lg, t, side, left, bid, bid_n in plan:
+                got = sold[t]
+                if row.get("mode") == "live":  # never below the bid we saw
+                    k, price = await self._order(t, side, Action.SELL, left, bid)
+                else:  # paper: only what's bid for at that price
+                    k, price = (min(left, bid_n) if bid_n else left), bid
+                if k < 1:
+                    continue
+                net = k * price - fee_cents(price, k, ws.fee_rate)
+                got[0] += k
+                got[1] += net
+                self.e.datalog.write("hedge", id=pid, kind="sell", mode=row.get("mode"),
+                                     rule=row.get("rule"), event=row.get("event"), ticker=t,
+                                     side=side.value, n=k, price=price, payout=net,
+                                     note=f"take profit: sold {k} {side.value.upper()} "
+                                          f"{lg.get('label', t)} at {price}c (locks "
+                                          f"{(value - cost) / 100:+.2f} of "
+                                          f"{most / 100:+.2f})")  # fmt: skip
+                logger.warning("HEDGE TAKE PROFIT %s %s x%d @%dc", pid, t, k, price)
 
     async def _sell_high(self) -> None:
         """Any leg we hold that can be sold at hedge_sell_at (99c) or more: sell it now
