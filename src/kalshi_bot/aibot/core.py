@@ -33,6 +33,7 @@ class Settings:
     max_minutes: float = 40.0  # ...to this many
     contracts: int = 50  # contracts a bet
     dollars: float = 0.0  # most dollars a bet (0 = by contracts)
+    max_price: int = 99  # never pay more than this a contract while buying up (99 = no limit)
     loop_seconds: float = 30.0
     fee_rate: float = 0.07
     data_dir: str = ""

@@ -17,10 +17,34 @@ from kalshi_bot.aibot.core import CITIES, Bet, Log, Picture, Settings, bets, par
 from kalshi_bot.exchange.models import Action, Market, OrderRequest, OrderType, Side, TimeInForce
 from kalshi_bot.weather import analyst
 from kalshi_bot.weather.fees import fee_cents
-from kalshi_bot.weather.fifteen import book_quotes
+from kalshi_bot.weather.fifteen import _book_levels
 from kalshi_bot.weather.sure import parse_ts
 
 logger = logging.getLogger("kalshi_bot.aibot")
+
+
+def ask_ladder(
+    book: dict[str, Any] | None, side: Side, max_price: int = 99
+) -> list[tuple[int, int]]:
+    """What's for sale on one side, cheapest first: (price, contracts). Kalshi lists bids
+    only, so buying YES takes NO bids at 100 - bid, and the other way round."""
+    if not book:
+        return []
+    other = _book_levels(book, "no" if side is Side.YES else "yes")
+    asks = sorted((100 - p, q) for p, q in other)
+    return [(p, q) for p, q in asks if 0 < p <= max_price]
+
+
+def walk(lad: list[tuple[int, int]], n: int, rate: float) -> tuple[int, int, int]:
+    """Buying n up the ladder: (total cents with fees, highest price paid, contracts got)."""
+    total, top, got = 0, 0, 0
+    for p, q in lad:
+        if got >= n:
+            break
+        k = min(q, n - got)
+        total += p * k + fee_cents(p, k, rate)
+        top, got = p, got + k
+    return total, top, got
 
 
 class AIBot:
@@ -217,30 +241,36 @@ class AIBot:
     async def _buy(
         self, et: str, city: str, pick: Bet, data: dict[str, Any], now: datetime
     ) -> None:
+        """Buys the full contract count, walking up the prices on the book (like typing
+        a bigger amount in the Kalshi app). Stops early only at AIBOT_MAX_PRICE,
+        AIBOT_DOLLARS, or when the book runs out."""
         s = self.s
-        prices: list[int] = []
-        sizes: list[int] = []
+        ladders: list[list[tuple[int, int]]] = []
         for t, side, _, _ in pick.legs:
-            q = book_quotes(await self.k.get_orderbook(t), side)
-            if not q or not q[0]:
+            lad = ask_ladder(await self.k.get_orderbook(t), side, s.max_price)
+            if not lad:
                 self.log.write("skip", event=et, city=city, why=f"nobody selling {side.value} {t}")
                 return
-            prices.append(int(q[0]))
-            sizes.append(int(q[1]))
-        n = min([s.contracts, *sizes])
+            ladders.append(lad)
+        n = min([s.contracts, *(sum(q for _, q in lad) for lad in ladders)])
 
         def cost_of(k: int) -> int:
-            return sum(p * k + fee_cents(p, k, s.fee_rate) for p in prices)
+            return sum(walk(lad, k, s.fee_rate)[0] for lad in ladders)
 
-        while s.dollars and n > 0 and cost_of(n) > s.dollars * 100:
-            n -= 1
+        if s.dollars and cost_of(n) > s.dollars * 100:
+            lo, hi = 0, n  # most contracts that fit the dollar cap
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                lo, hi = (mid, hi) if cost_of(mid) <= s.dollars * 100 else (lo, mid - 1)
+            n = lo
         if n < 1:
             self.log.write("skip", event=et, city=city, why="too small")
             return
+        prices = [walk(lad, n, s.fee_rate)[1] for lad in ladders]  # highest price needed
         legs: list[dict[str, Any]] = []
         for (t, side, _, label), price in zip(pick.legs, prices, strict=True):
             got_n, got_p = n, price
-            if self.live:
+            if self.live:  # one order at the highest price needed: fills every level below it
                 got_n, got_p = await self._order(t, side, n, price)
             legs.append(
                 {
@@ -257,8 +287,14 @@ class AIBot:
         if not held:
             self.log.write("skip", event=et, city=city, why="orders didn't fill")
             return
+        for lg, lad in zip(legs, ladders, strict=False):
+            if not self.live:  # paper: what walking the book would have cost
+                lg["cost"], lg["top"] = walk(lad, lg["n"], s.fee_rate)[:2]
+                lg["price"] = round(walk(lad, lg["n"], 0.0)[0] / lg["n"], 1)  # average, no fee
         cost = sum(
-            lg["price"] * lg["n"] + fee_cents(lg["price"], lg["n"], s.fee_rate) for lg in held
+            lg.get("cost")
+            or round(lg["price"] * lg["n"]) + fee_cents(round(lg["price"]), lg["n"], s.fee_rate)
+            for lg in held
         )
         pid = f"{et}|{now.isoformat(timespec='seconds')}"
         note = (
