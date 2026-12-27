@@ -13,7 +13,17 @@ from typing import Any
 
 import httpx
 
-from kalshi_bot.aibot.core import CITIES, Bet, Log, Picture, Settings, bets, parse, prompt
+from kalshi_bot.aibot.core import (
+    CITIES,
+    Bet,
+    Log,
+    Picture,
+    Settings,
+    bets,
+    live_minutes,
+    parse,
+    prompt,
+)
 from kalshi_bot.exchange.models import Action, Market, OrderRequest, OrderType, Side, TimeInForce
 from kalshi_bot.weather import analyst
 from kalshi_bot.weather.fees import fee_cents
@@ -93,6 +103,22 @@ class AIBot:
                 self.index_ids[series] = cid
                 return pts
         return []
+
+    async def _live(self, series: str) -> list[Any]:
+        """Kalshi's detailed feed for the last 30 min: raw station readings for the minutes
+        it hasn't finalized yet (plus finalized ones to learn each station's usual gap)."""
+        cid = self.index_ids.get(series)
+        req = getattr(self.k, "_request", None)
+        if not cid or req is None:
+            return []
+        try:
+            data = await req(
+                "GET", f"/live_data/weather/{cid}", params={"last_sec": 1800, "detailed": "true"}
+            )
+        except Exception as exc:
+            logger.warning("aibot: live feed for %s failed: %s", series, exc)
+            return []
+        return live_minutes(data.get("timeseries") or [])
 
     async def _get(self, url: str) -> Any:
         hit = self._nws.get(url)
@@ -193,8 +219,10 @@ class AIBot:
             return
         index = await self._index(series, now)
         reading = (close + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
-        pic = Picture(city, tz, now, close, reading, index, await self._forecast(series, now))
-        choices = bets(ms, index[-1][1] if index else None, self.s.contracts, self.s.fee_rate)
+        live = await self._live(series)
+        pic = Picture(city, tz, now, close, reading, index, await self._forecast(series, now), live)
+        temp_now = live[-1].est_f if live else (index[-1][1] if index else None)
+        choices = bets(ms, temp_now, self.s.contracts, self.s.fee_rate)
         if not choices:
             return
         text_in = prompt(pic, ms, choices)
@@ -223,6 +251,8 @@ class AIBot:
             cost_cents=round(cost, 2),
             minutes_left=round((close - now).total_seconds() / 60, 1),
             index_f=index[-1][1] if index else None,
+            live_f=live[-1].est_f if live else None,
+            live_at=live[-1].t.isoformat() if live else None,
             prompt=text_in[:5000],
         )
         self.status["cities"][city] = f"{et}: {'bet ' + pick.id if pick else 'no bet'}"

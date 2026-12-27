@@ -162,7 +162,11 @@ def test_claude_sees_the_picture_and_paper_bet_settles(tmp_path: Path) -> None:
     asyncio.run(bot.step())
     p = http.prompts[0]
     assert (
-        "Miami" in p and "Kalshi index now: 73.80F" in p and "74F Sunny" in p and "73 or above" in p
+        "Miami" in p
+        and "Last FINAL index: 73.80F" in p
+        and "Index, last 3 hours" in p
+        and "74F Sunny" in p
+        and "73 or above" in p
     )
     o = list(bot.log.rows("open"))
     assert (
@@ -470,3 +474,60 @@ def test_instructions_say_predict_the_winner() -> None:
     from kalshi_bot.aibot.core import SYSTEM
 
     assert "PREDICT THE WINNER" in SYSTEM and "No long shots" in SYSTEM
+
+
+def _detailed(now: datetime) -> dict[str, Any]:
+    """Final minutes: KMIA runs 0.5 warm, KFLL 0.5 cool vs the index. Last 5 min incomplete."""
+    pts = []
+    for m in range(30, 5, -1):
+        t = int((now - timedelta(minutes=m)).timestamp() * 1000)
+        pts.append({"t": t, "v": 73.8, "status": "normal", "stations": [
+            {"station_id": "KFLL", "code": "ok", "temp_f": 73.3},
+            {"station_id": "KMIA", "code": "ok", "temp_f": 74.3}]})  # fmt: skip
+    for m in range(5, 0, -1):
+        t = int((now - timedelta(minutes=m)).timestamp() * 1000)
+        st = [{"station_id": "KMIA", "code": "pending", "temp_f": 73.2 - (5 - m) * 0.2}]
+        if m > 1:  # newest minute: KFLL hasn't reported yet
+            st.append({"station_id": "KFLL", "code": "pending", "temp_f": 72.2 - (5 - m) * 0.2})
+        else:
+            st.append({"station_id": "KFLL", "code": "missing"})
+        pts.append({"t": t, "status": "incomplete", "stations": st})
+    return {"timeseries": pts}
+
+
+def test_live_minutes_estimate_from_raw_station_readings() -> None:
+    from kalshi_bot.aibot.core import live_minutes
+
+    live = live_minutes(_detailed(NOW)["timeseries"])
+    assert len(live) == 5
+    assert live[0].est_f == 72.7  # (73.2-0.5 + 72.2+0.5)/2
+    assert live[-1].est_f == 71.9 and live[-1].stations == {"KMIA": 72.4} and live[-1].expected == 2
+
+
+def test_claude_gets_the_live_temperature(tmp_path: Path) -> None:
+    bot, k, http, _ = make(tmp_path, {"pick": "none", "reasoning": "x"})
+    calls: list[Any] = []
+
+    async def req(method: str, path: str, params: Any = None) -> Any:
+        calls.append((path, params))
+        return _detailed(NOW)
+
+    k._request = req  # type: ignore[attr-defined]
+    asyncio.run(bot.step())
+    p = http.prompts[0]
+    assert calls == [("/live_data/weather/miami", {"last_sec": 1800, "detailed": "true"})]
+    assert "LIVE temperature" in p and "about 71.9F at 3:24 PM" in p and "1 of 2 stations" in p
+    assert "Last FINAL index: 73.80F" in p
+    a = bot.log.rows("ask")[0]
+    assert a["live_f"] == 71.9 and a["index_f"] == 73.8
+
+
+def test_live_feed_down_still_works(tmp_path: Path) -> None:
+    bot, k, http, _ = make(tmp_path, {"pick": "none", "reasoning": "x"})
+
+    async def req(method: str, path: str, params: Any = None) -> Any:
+        raise RuntimeError("boom")
+
+    k._request = req  # type: ignore[attr-defined]
+    asyncio.run(bot.step())
+    assert "no live readings came through" in http.prompts[0]
