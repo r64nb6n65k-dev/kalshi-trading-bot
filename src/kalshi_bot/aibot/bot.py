@@ -61,16 +61,18 @@ class AIBot:
         self.http = http
         self.now_fn = now_fn or (lambda: datetime.now(UTC))
         self.mode = "live" if live else "paper"
-        self.asked: set[str] = set()
+        self.bet_on: set[str] = set()  # markets it already bet: done for that hour
+        self.last_ask: dict[str, datetime] = {}  # when it last asked Claude, per market
         self.open: dict[str, dict[str, Any]] = {}
         self.index_ids: dict[str, str] = {}
         self._nws: dict[str, tuple[datetime, Any]] = {}
         self.status: dict[str, Any] = {"mode": self.mode, "cities": {}, "error": None}
         for r in log.rows():
-            if r.get("type") == "ask":
-                self.asked.add(str(r.get("event")))
+            if r.get("type") == "ask" and (t := parse_ts(r.get("t"))):
+                self.last_ask[str(r.get("event"))] = t
             elif r.get("type") == "open":
                 self.open[str(r["id"])] = r
+                self.bet_on.add(str(r.get("event")))
             elif r.get("type") == "settle":
                 self.open.pop(str(r.get("id")), None)
 
@@ -151,13 +153,23 @@ class AIBot:
         et = min(closes, key=lambda e: closes[e])
         group, close = events[et], closes[et]
         mins = (close - now).total_seconds() / 60
-        if et in self.asked:
-            self.status["cities"][city] = f"{et}: already decided"
+        if et in self.bet_on:
+            self.status["cities"][city] = f"{et}: bet placed, holding till it settles"
             return
-        if not self.s.min_minutes <= mins <= self.s.max_minutes:
+        if mins > self.s.max_minutes:
             self.status["cities"][city] = (
-                f"{et}: closes in {mins:.0f} min, "
-                f"asks at {self.s.max_minutes:.0f}-{self.s.min_minutes:.0f}"
+                f"{et}: watching, closes in {mins:.0f} min, decides at "
+                f"{self.s.max_minutes:.0f} min left"
+            )
+            return
+        if mins < self.s.min_minutes:
+            self.status["cities"][city] = f"{et}: closing, no more bets this hour"
+            return
+        last = self.last_ask.get(et)
+        if last and (now - last).total_seconds() < self.s.recheck_minutes * 60:
+            wait = self.s.recheck_minutes - (now - last).total_seconds() / 60
+            self.status["cities"][city] = (
+                f"{et}: no bet yet, asks Claude again in {wait:.0f} min ({mins:.0f} min left)"
             )
             return
         await self._decide(series, et, group, close, now)
@@ -188,7 +200,7 @@ class AIBot:
         text_in = prompt(pic, ms, choices)
         text, cost = await self._ask(key, text_in)
         data = parse(text, {b.id for b in choices})
-        self.asked.add(et)
+        self.last_ask[et] = now
         pick = next((b for b in choices if b.id == data["pick"]), None)
         self.log.write(
             "ask",
@@ -319,6 +331,7 @@ class AIBot:
             note=note,
         )
         self.open[pid] = row
+        self.bet_on.add(et)
         logger.warning(
             "AIBOT %s %s: %s (%s)", self.mode.upper(), et, pick.text(), data["reasoning"][:120]
         )

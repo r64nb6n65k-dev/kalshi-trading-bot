@@ -29,8 +29,9 @@ class Settings:
 
     model: str = "claude-opus-5-5"
     budget_cents: int = 300  # most to spend on Claude a day
-    min_minutes: float = 25.0  # ask Claude from this many minutes before close...
-    max_minutes: float = 40.0  # ...to this many
+    max_minutes: float = 25.0  # watches all hour; first asks Claude at this many min left
+    min_minutes: float = 0.0  # keeps asking until this many min left (0 = till close)
+    recheck_minutes: float = 5.0  # after a "no bet", asks again this often
     contracts: int = 50  # contracts a bet
     dollars: float = 0.0  # most dollars a bet (0 = by contracts)
     max_price: int = 99  # never pay more than this a contract while buying up (99 = no limit)

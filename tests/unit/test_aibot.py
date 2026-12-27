@@ -16,7 +16,7 @@ from kalshi_bot.exchange.models import Market, Order, Side
 from kalshi_bot.weather.fees import fee_cents
 
 NOW = datetime(2026, 12, 26, 20, 25, tzinfo=UTC)  # 3:25pm Eastern
-CLOSE = NOW + timedelta(minutes=30)  # 3:55pm close, 4pm reading
+CLOSE = NOW + timedelta(minutes=20)  # 20 min left, 4pm reading
 EV = "KXTEMPMIAH-26DEC2616"
 
 
@@ -173,7 +173,7 @@ def test_claude_sees_the_picture_and_paper_bet_settles(tmp_path: Path) -> None:
     )
     assert o[0]["cost_cents"] == 66 * 50 + fee_cents(66, 50)
     asyncio.run(bot.step())
-    assert len(http.prompts) == 1  # one decision per market
+    assert len(http.prompts) == 1  # bet placed: no more asks that hour
     k.results = {f"{EV}-T72.99": "yes"}
     asyncio.run(bot.step())
     st = bot.log.rows("settle")[0]
@@ -199,14 +199,14 @@ def test_none_means_no_bet_but_decision_logged(tmp_path: Path) -> None:
 
 def test_only_asks_in_the_window(tmp_path: Path) -> None:
     bot, _, http, clock = make(tmp_path, {"pick": "none"})
-    clock[0] = NOW - timedelta(minutes=30)  # 60 min before close
+    clock[0] = NOW - timedelta(minutes=30)  # 50 min before close
     asyncio.run(bot.step())
-    assert http.prompts == [] and "asks at" in bot.status["cities"]["Miami"]
+    assert http.prompts == [] and "watching" in bot.status["cities"]["Miami"]
 
 
 def test_daily_budget_stops_asking(tmp_path: Path) -> None:
     bot, _, http, _ = make(tmp_path, {"pick": "none"}, budget_cents=1)
-    bot.log.write("ask", event="X", cost_cents=5)
+    bot.log.write("ask", event="X", cost_cents=5, t=NOW.isoformat())
     asyncio.run(bot.step())
     assert http.prompts == [] and "budget" in bot.status["error"]
 
@@ -399,3 +399,39 @@ def test_max_price_and_thin_book(tmp_path: Path) -> None:
     k.get_orderbook = book  # type: ignore[method-assign]
     asyncio.run(bot.step())
     assert bot.log.rows("open")[0]["legs"][0]["n"] == 25  # stops at 67c: only 25 for sale
+
+
+def test_after_no_bet_asks_again_every_5_min_till_close(tmp_path: Path) -> None:
+    bot, _, http, clock = make(
+        tmp_path, {"expect_f": 73.0, "confidence": 40, "pick": "none", "reasoning": "close call"}
+    )
+    clock[0] = CLOSE - timedelta(minutes=26)
+    asyncio.run(bot.step())
+    assert http.prompts == []  # 26 min left: only watching
+    for left, asks in [(25, 1), (23, 1), (20, 2), (17, 2), (15, 3), (10, 4), (5, 5), (0.5, 5)]:
+        clock[0] = CLOSE - timedelta(minutes=left)
+        asyncio.run(bot.step())
+        assert len(http.prompts) == asks, left
+    assert bot.log.rows("open") == []
+
+
+def test_no_bet_then_bet_then_stops(tmp_path: Path) -> None:
+    bot, _, http, clock = make(tmp_path, {"pick": "none", "reasoning": "wait"})
+    asyncio.run(bot.step())
+    http.reply = {"expect_f": 74.0, "confidence": 85, "pick": pick_id("73 or above", "yes"),
+                  "reasoning": "now it's clear"}  # fmt: skip
+    clock[0] = NOW + timedelta(minutes=5)
+    asyncio.run(bot.step())
+    assert len(bot.log.rows("open")) == 1
+    clock[0] = NOW + timedelta(minutes=10)
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 2 and "holding" in bot.status["cities"]["Miami"]
+
+
+def test_restart_keeps_the_5_min_wait(tmp_path: Path) -> None:
+    bot, _, _, _ = make(tmp_path, {"pick": "none", "reasoning": "wait"})
+    asyncio.run(bot.step())
+    bot2, _, http2, clock2 = make(tmp_path, {"pick": "none", "reasoning": "wait"})
+    clock2[0] = NOW + timedelta(minutes=2)
+    asyncio.run(bot2.step())
+    assert http2.prompts == []
