@@ -35,7 +35,8 @@ class Settings:
     contracts: int = 50  # contracts a bet
     dollars: float = 0.0  # most dollars a bet (0 = by contracts)
     min_confidence: int = 60  # never bet unless Claude rates its pick at least this % to win
-    max_price: int = 90  # never buy anything priced above this (cents a contract)
+    max_price: int = 75  # never buy anything priced above this (cents a contract)
+    max_slip: int = 2  # pay at most this many cents above the price Claude saw
     loop_seconds: float = 30.0
     fee_rate: float = 0.07
     data_dir: str = ""
@@ -199,11 +200,15 @@ reading. Then pick that side.
   clouds, rain, fronts, and how fast it's moving.
 - If you truly can't tell which side wins, pick "none" and you'll be asked again a few
   minutes later.
+- Size: say "half" when a single station ticking one degree the wrong way would flip your
+  pick (it's sitting right on the line). Say "full" when it would take two or more stations
+  moving against you.
 
 Reply with ONLY this JSON:
 {"expect_f": <where the index will be at the reading, one decimal>,
  "confidence": <0-100, the chance your pick WINS>,
  "pick": "<one bet id from the list, or none>",
+ "size": "<full or half>",
  "reasoning": "<2-4 plain sentences, like you'd explain to a friend>"}"""
 
 
@@ -326,6 +331,7 @@ def parse(text: str, ids: set[str]) -> dict[str, Any]:
     except (TypeError, ValueError):
         data["confidence"] = 0
     data["reasoning"] = str(data.get("reasoning") or "")[:900]
+    data["size"] = "half" if str(data.get("size") or "").strip().lower() == "half" else "full"
     try:
         data["expect_f"] = round(float(data.get("expect_f") or "x"), 1)
     except (TypeError, ValueError):
