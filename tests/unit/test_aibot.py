@@ -619,3 +619,11 @@ def test_unreadable_reply_is_skipped_counted_and_not_reasked(tmp_path: Path) -> 
     clock[0] = NOW + timedelta(minutes=1)
     asyncio.run(bot.step())
     assert len(http.prompts) == 1  # waits the usual 5 min, no 30-second loop
+
+
+def test_no_daily_claude_limit_by_default(tmp_path: Path) -> None:
+    assert Settings().budget_cents == 0
+    bot, _, http, _ = make(tmp_path, {"pick": "none", "reasoning": "x"})
+    bot.log.write("ask", event="X", cost_cents=100000, t=NOW.isoformat())
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 1
