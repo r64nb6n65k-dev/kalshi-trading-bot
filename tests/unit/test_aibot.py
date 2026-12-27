@@ -565,3 +565,38 @@ def test_nothing_above_90c_is_offered_or_bought(tmp_path: Path) -> None:
     bot, _, http, _ = make(tmp_path, {"pick": "none", "reasoning": "x"})
     asyncio.run(bot.step())
     assert "@97c" not in http.prompts[0] and "@66c" in http.prompts[0]
+
+
+async def _deep_book(tk: str) -> dict[str, Any]:  # YES for sale: 10 @66, 15 @67, 100 @72
+    return {"yes": [[60, 100]], "no": [[34, 10], [33, 15], [28, 100]]}
+
+
+def test_wont_chase_more_than_2c_above_claudes_price(tmp_path: Path) -> None:
+    # Like Miami 4 AM: Claude judged 72c, bot paid 81.5c. Now it stops at 66+2 = 68c.
+    reply = {"expect_f": 74.0, "confidence": 85, "pick": pick_id("73 or above", "yes"),
+             "reasoning": "x"}  # fmt: skip
+    bot, k, _, _ = make(tmp_path, reply)
+    k.get_orderbook = _deep_book  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    leg = bot.log.rows("open")[0]["legs"][0]
+    assert leg["n"] == 25 and leg["top"] == 67
+
+
+def test_half_size_when_claude_says_its_on_the_line(tmp_path: Path) -> None:
+    reply = {"expect_f": 74.0, "confidence": 70, "pick": pick_id("73 or above", "yes"),
+             "size": "half", "reasoning": "one station tick flips it"}  # fmt: skip
+    bot, _, _, _ = make(tmp_path, reply)
+    asyncio.run(bot.step())
+    o = bot.log.rows("open")[0]
+    assert o["legs"][0]["n"] == 25 and o["size"] == "half"
+    assert bot.log.rows("ask")[0]["size"] == "half"
+
+
+def test_defaults_75c_cap_and_full_size() -> None:
+    from kalshi_bot.aibot.core import SYSTEM
+
+    s = Settings()
+    assert (s.max_price, s.max_slip, s.contracts) == (75, 2, 50)
+    assert parse('{"pick": "B1", "size": "HALF"}', {"B1"})["size"] == "half"
+    assert parse('{"pick": "B1"}', {"B1"})["size"] == "full"
+    assert '"size"' in SYSTEM

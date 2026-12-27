@@ -245,6 +245,7 @@ class AIBot:
             mode=self.mode,
             expect_f=data["expect_f"],
             confidence=data["confidence"],
+            size=data.get("size"),
             pick=pick.text() if pick else ("none - " + blocked if blocked else "none"),
             blocked=blocked,
             reasoning=data["reasoning"],
@@ -292,17 +293,22 @@ class AIBot:
         self, et: str, city: str, pick: Bet, data: dict[str, Any], now: datetime
     ) -> None:
         """Buys the full contract count, walking up the prices on the book (like typing
-        a bigger amount in the Kalshi app). Stops early only at AIBOT_MAX_PRICE,
-        AIBOT_DOLLARS, or when the book runs out."""
+        a bigger amount in the Kalshi app), but never more than AIBOT_MAX_SLIP cents above
+        the price Claude judged, never above AIBOT_MAX_PRICE. Half size when Claude says the
+        pick sits right on the line."""
         s = self.s
         ladders: list[list[tuple[int, int]]] = []
-        for t, side, _, _ in pick.legs:
-            lad = ask_ladder(await self.k.get_orderbook(t), side, s.max_price)
+        for t, side, seen, _ in pick.legs:
+            cap = min(s.max_price, seen + s.max_slip)
+            lad = ask_ladder(await self.k.get_orderbook(t), side, cap)
             if not lad:
-                self.log.write("skip", event=et, city=city, why=f"nobody selling {side.value} {t}")
+                self.log.write(
+                    "skip", event=et, city=city, why=f"price moved: nothing at {cap}c or less"
+                )
                 return
             ladders.append(lad)
-        n = min([s.contracts, *(sum(q for _, q in lad) for lad in ladders)])
+        want = max(1, s.contracts // 2) if data.get("size") == "half" else s.contracts
+        n = min([want, *(sum(q for _, q in lad) for lad in ladders)])
 
         def cost_of(k: int) -> int:
             return sum(walk(lad, k, s.fee_rate)[0] for lad in ladders)
@@ -364,6 +370,7 @@ class AIBot:
             legs=held,
             cost_cents=cost,
             confidence=data["confidence"],
+            size=data.get("size"),
             expect_f=data["expect_f"],
             reasoning=data["reasoning"],
             note=note,
