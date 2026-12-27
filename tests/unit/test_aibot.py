@@ -582,21 +582,94 @@ def test_wont_chase_more_than_2c_above_claudes_price(tmp_path: Path) -> None:
     assert leg["n"] == 25 and leg["top"] == 67
 
 
-def test_half_size_when_claude_says_its_on_the_line(tmp_path: Path) -> None:
-    reply = {"expect_f": 74.0, "confidence": 70, "pick": pick_id("73 or above", "yes"),
-             "size": "half", "reasoning": "one station tick flips it"}  # fmt: skip
-    bot, _, _, _ = make(tmp_path, reply)
-    asyncio.run(bot.step())
-    o = bot.log.rows("open")[0]
-    assert o["legs"][0]["n"] == 25 and o["size"] == "half"
-    assert bot.log.rows("ask")[0]["size"] == "half"
-
-
-def test_defaults_75c_cap_and_full_size() -> None:
+def test_defaults_and_sit_out_instruction() -> None:
     from kalshi_bot.aibot.core import SYSTEM
 
     s = Settings()
     assert (s.max_price, s.max_slip, s.contracts) == (75, 2, 50)
-    assert parse('{"pick": "B1", "size": "HALF"}', {"B1"})["size"] == "half"
-    assert parse('{"pick": "B1"}', {"B1"})["size"] == "full"
-    assert '"size"' in SYSTEM
+    assert "sit it out" in SYSTEM and "sells early" in SYSTEM and '"size"' not in SYSTEM
+
+
+def _live_feed(temp: float) -> Any:
+    """Kalshi detailed feed where both Miami stations read `temp` right now."""
+
+    async def req(method: str, path: str, params: Any = None) -> Any:
+        t = int((NOW - timedelta(minutes=10)).timestamp() * 1000)
+        fin = {
+            "t": t,
+            "v": 73.8,
+            "status": "normal",
+            "stations": [
+                {"station_id": "KMIA", "code": "ok", "temp_f": 73.8},
+                {"station_id": "KFLL", "code": "ok", "temp_f": 73.8},
+            ],
+        }
+        inc = {"t": t + 540_000, "status": "incomplete", "stations": [
+            {"station_id": "KMIA", "code": "pending", "temp_f": temp},
+            {"station_id": "KFLL", "code": "pending", "temp_f": temp}]}  # fmt: skip
+        return {"timeseries": [fin, inc]}
+
+    return req
+
+
+async def _bids(tk: str) -> dict[str, Any]:  # YES bids: 30 @40c, 100 @35c
+    return {"yes": [[40, 30], [35, 100]], "no": [[34, 100]]}
+
+
+def _holding(tmp_path: Path, live: bool = False) -> tuple[AIBot, FakeK]:
+    reply = {"expect_f": 74.0, "confidence": 85, "pick": pick_id("73 or above", "yes"),
+             "reasoning": "x"}  # fmt: skip
+    bot, k, http, _ = make(tmp_path, reply, live=live)
+    k._request = _live_feed(73.8)  # type: ignore[attr-defined]
+    asyncio.run(bot.step())  # buys YES 73 or above (line 72.99), 50 @66
+    assert len(bot.open) == 1
+    http.reply = {"pick": "none", "reasoning": "x"}
+    return bot, k
+
+
+def test_sells_early_when_live_temp_crosses_to_losing_side(tmp_path: Path) -> None:
+    bot, k = _holding(tmp_path)
+    k._request = _live_feed(72.5)  # type: ignore[attr-defined]  # dropped under 73
+    k.get_orderbook = _bids  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    ex = bot.log.rows("exit")
+    got = 40 * 30 - fee_cents(40, 30) + 35 * 20 - fee_cents(35, 20)
+    cost = bot.log.rows("open")[0]["cost_cents"]
+    assert len(ex) == 1 and ex[0]["payout"] == got and ex[0]["pnl"] == got - cost
+    assert "losing side" in ex[0]["why"] and bot.open == {}
+    k.results = {f"{EV}-T72.99": "yes"}  # it settles later: no double count
+    asyncio.run(bot.step())
+    assert bot.log.rows("settle") == []
+    b = board(bot.log.rows())
+    assert b["bets"][0]["status"] == "sold early, lost" and b["pnl"] == got - cost
+
+
+def test_holds_while_live_temp_is_on_winning_side(tmp_path: Path) -> None:
+    bot, k = _holding(tmp_path)
+    k._request = _live_feed(73.4)  # type: ignore[attr-defined]  # still 73+
+    asyncio.run(bot.step())
+    assert bot.log.rows("exit") == [] and len(bot.open) == 1
+
+
+def test_live_mode_sends_a_sell_order(tmp_path: Path) -> None:
+    bot, k = _holding(tmp_path, live=True)
+    k._request = _live_feed(72.0)  # type: ignore[attr-defined]
+    k.get_orderbook = _bids  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    o = k.orders[-1]
+    assert (o.action.value, o.side, o.count, o.yes_price) == ("sell", Side.YES, 50, 35)
+    assert len(bot.log.rows("exit")) == 1
+
+
+def test_partial_sell_rest_rides_to_settlement(tmp_path: Path) -> None:
+    bot, k = _holding(tmp_path, live=True)
+    k._request = _live_feed(72.0)  # type: ignore[attr-defined]
+    k.get_orderbook = _bids  # type: ignore[method-assign]
+    k.fill = {f"{EV}-T72.99": 20}  # only 20 of 50 sell
+    asyncio.run(bot.step())
+    assert bot.log.rows("exit") == [] and bot.log.rows("partial_exit")[0]["sold"] == 20
+    k._request = _live_feed(73.4)  # type: ignore[attr-defined]  # recovers; hold the rest
+    k.results = {f"{EV}-T72.99": "yes"}
+    asyncio.run(bot.step())
+    st = bot.log.rows("settle")[0]
+    assert st["payout"] == 3000 + (35 * 20 - fee_cents(35, 20))

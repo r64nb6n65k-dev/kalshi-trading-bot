@@ -200,15 +200,16 @@ reading. Then pick that side.
   clouds, rain, fronts, and how fast it's moving.
 - If you truly can't tell which side wins, pick "none" and you'll be asked again a few
   minutes later.
-- Size: say "half" when a single station ticking one degree the wrong way would flip your
-  pick (it's sitting right on the line). Say "full" when it would take two or more stations
-  moving against you.
+- If a single station ticking one degree the wrong way would flip your pick (it's sitting
+  right on the line), pick "none" and sit it out. Only bet when it would take two or more
+  stations moving against you.
+- Once you bet, the bot watches the live temperature and sells early if it moves to the
+  losing side of your line, so you don't have to ride a bad bet to the end.
 
 Reply with ONLY this JSON:
 {"expect_f": <where the index will be at the reading, one decimal>,
  "confidence": <0-100, the chance your pick WINS>,
  "pick": "<one bet id from the list, or none>",
- "size": "<full or half>",
  "reasoning": "<2-4 plain sentences, like you'd explain to a friend>"}"""
 
 
@@ -331,7 +332,6 @@ def parse(text: str, ids: set[str]) -> dict[str, Any]:
     except (TypeError, ValueError):
         data["confidence"] = 0
     data["reasoning"] = str(data.get("reasoning") or "")[:900]
-    data["size"] = "half" if str(data.get("size") or "").strip().lower() == "half" else "full"
     try:
         data["expect_f"] = round(float(data.get("expect_f") or "x"), 1)
     except (TypeError, ValueError):

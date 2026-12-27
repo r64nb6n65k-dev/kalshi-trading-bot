@@ -33,6 +33,15 @@ from kalshi_bot.weather.sure import parse_ts
 logger = logging.getLogger("kalshi_bot.aibot")
 
 
+def strike(ticker: str) -> float | None:
+    """The line from a ticker like KXTEMPMIAH-26DEC2708-T65.99 -> 65.99."""
+    tail = ticker.rsplit("-", 1)[-1]
+    try:
+        return float(tail[1:]) if tail[:1] == "T" else None
+    except ValueError:
+        return None
+
+
 def ask_ladder(
     book: dict[str, Any] | None, side: Side, max_price: int = 99
 ) -> list[tuple[int, int]]:
@@ -83,7 +92,7 @@ class AIBot:
             elif r.get("type") == "open":
                 self.open[str(r["id"])] = r
                 self.bet_on.add(str(r.get("event")))
-            elif r.get("type") == "settle":
+            elif r.get("type") in ("settle", "exit"):
                 self.open.pop(str(r.get("id")), None)
 
     # -- data -----------------------------------------------------------------------
@@ -155,6 +164,11 @@ class AIBot:
         except Exception as exc:
             logger.exception("aibot: settle failed")
             self.status["error"] = f"settle: {exc}"[:200]
+        try:
+            await self._watch(now)
+        except Exception as exc:
+            logger.exception("aibot: watch failed")
+            self.status["error"] = f"watch: {exc}"[:200]
         for series in CITIES:
             try:
                 await self._city(series, now)
@@ -245,7 +259,6 @@ class AIBot:
             mode=self.mode,
             expect_f=data["expect_f"],
             confidence=data["confidence"],
-            size=data.get("size"),
             pick=pick.text() if pick else ("none - " + blocked if blocked else "none"),
             blocked=blocked,
             reasoning=data["reasoning"],
@@ -294,8 +307,7 @@ class AIBot:
     ) -> None:
         """Buys the full contract count, walking up the prices on the book (like typing
         a bigger amount in the Kalshi app), but never more than AIBOT_MAX_SLIP cents above
-        the price Claude judged, never above AIBOT_MAX_PRICE. Half size when Claude says the
-        pick sits right on the line."""
+        the price Claude judged, never above AIBOT_MAX_PRICE."""
         s = self.s
         ladders: list[list[tuple[int, int]]] = []
         for t, side, seen, _ in pick.legs:
@@ -307,8 +319,7 @@ class AIBot:
                 )
                 return
             ladders.append(lad)
-        want = max(1, s.contracts // 2) if data.get("size") == "half" else s.contracts
-        n = min([want, *(sum(q for _, q in lad) for lad in ladders)])
+        n = min([s.contracts, *(sum(q for _, q in lad) for lad in ladders)])
 
         def cost_of(k: int) -> int:
             return sum(walk(lad, k, s.fee_rate)[0] for lad in ladders)
@@ -370,7 +381,6 @@ class AIBot:
             legs=held,
             cost_cents=cost,
             confidence=data["confidence"],
-            size=data.get("size"),
             expect_f=data["expect_f"],
             reasoning=data["reasoning"],
             note=note,
@@ -418,16 +428,101 @@ class AIBot:
         )
         return filled, got
 
+    # -- getting out early --------------------------------------------------------------
+    async def _watch(self, now: datetime) -> None:
+        """Every check: for each open bet, if the live temperature is now on the losing side
+        of our line, sell it at the best bids instead of riding it to settlement."""
+        live_by_series: dict[str, Any] = {}
+        for pid, row in list(self.open.items()):
+            legs = row.get("legs") or []
+            if len(legs) != 1 or row.get("exiting_done"):
+                continue  # only single-side bets
+            lg = legs[0]
+            line = strike(lg["ticker"])
+            series = lg["ticker"].split("-", 1)[0]
+            if line is None or series not in CITIES:
+                continue
+            m = await self.k.get_market(lg["ticker"])
+            close = parse_ts(m.close_time)
+            if str(m.result or "") or (close is not None and close <= now):
+                continue  # market closed: can't sell, settlement decides
+            if series not in live_by_series:
+                if series not in self.index_ids:
+                    await self._index(series, now)
+                live_by_series[series] = await self._live(series)
+            live = live_by_series[series]
+            if not live:
+                continue
+            temp = live[-1].est_f
+            winning = temp > line if lg["side"] == "yes" else temp <= line
+            if winning:
+                continue
+            await self._sell(pid, row, lg, temp, line, now)
+
+    async def _sell(
+        self, pid: str, row: dict[str, Any], lg: dict[str, Any], temp: float, line: float,
+        now: datetime,
+    ) -> None:  # fmt: skip
+        s = self.s
+        side = Side(lg["side"])
+        bids = sorted(_book_levels(await self.k.get_orderbook(lg["ticker"]), side.value),
+                      reverse=True)  # fmt: skip
+        held = int(lg["n"]) - int(row.get("sold_n") or 0)
+        if not bids or held < 1:
+            return
+        got, sold, low = 0, 0, 0
+        for p, q in bids:
+            k = min(q, held - sold)
+            if k < 1:
+                break
+            got += p * k - fee_cents(p, k, s.fee_rate)
+            sold, low = sold + k, p
+        if self.live:
+            o = OrderRequest(
+                ticker=lg["ticker"], action=Action.SELL, side=side, count=sold,
+                type=OrderType.LIMIT, yes_price=low if side is Side.YES else None,
+                no_price=low if side is Side.NO else None,
+                time_in_force=TimeInForce.IMMEDIATE_OR_CANCEL,
+            )  # fmt: skip
+            try:
+                resp = await self.k.create_order(o)
+            except Exception as exc:
+                self.log.write("order", ticker=lg["ticker"], action="sell", n=sold, price=low,
+                               filled=0, error=str(exc)[:300])  # fmt: skip
+                return
+            filled = int(resp.fill_count or 0)
+            avg = int(resp.outcome_fill_price or low)
+            self.log.write("order", ticker=lg["ticker"], action="sell", n=sold, price=low,
+                           filled=filled, fill_price=avg, order_id=resp.order_id)  # fmt: skip
+            if filled < 1:
+                return
+            got = avg * filled - fee_cents(avg, filled, s.fee_rate)
+            sold = filled
+        row["sold_n"] = int(row.get("sold_n") or 0) + sold
+        row["sold_cents"] = int(row.get("sold_cents") or 0) + got
+        if row["sold_n"] < int(lg["n"]):
+            self.log.write("partial_exit", id=pid, event=row.get("event"), sold=sold, got=got)
+            return  # try to sell the rest next check
+        pnl = int(row["sold_cents"]) - int(row.get("cost_cents") or 0)
+        self.log.write(
+            "exit", id=pid, event=row.get("event"), city=row.get("city"), mode=row.get("mode"),
+            payout=row["sold_cents"], pnl=pnl, live_f=temp, line=line,
+            why=f"live temp {temp:.1f}F moved to the losing side of {line:g}F - sold early",
+        )  # fmt: skip
+        self.open.pop(pid, None)
+        logger.warning("AIBOT %s sold early %s: %s", self.mode.upper(), row.get("event"), pnl)
+
     async def _settle(self) -> None:
         for pid, row in list(self.open.items()):
-            pay, done = 0, True
+            pay, done = int(row.get("sold_cents") or 0), True
             for lg in row.get("legs") or []:
                 m = await self.k.get_market(lg["ticker"])
                 res = str(m.result or "").lower()
                 if res not in ("yes", "no"):
                     done = False
                     break
-                pay += 100 * int(lg["n"]) if res == lg["side"] else 0
+                left = int(lg["n"]) - int(row.get("sold_n") or 0)
+                pay += 100 * left if res == lg["side"] else 0
             if not done:
                 continue
             pnl = pay - int(row.get("cost_cents") or 0)
@@ -448,9 +543,16 @@ class AIBot:
             await asyncio.sleep(self.s.loop_seconds)
 
 
+def status(e: dict[str, Any] | None) -> str:
+    if not e:
+        return "open"
+    res = "won" if int(e.get("pnl") or 0) > 0 else "lost"
+    return f"sold early, {res}" if e.get("type") == "exit" else res
+
+
 def board(rows: list[dict[str, Any]]) -> dict[str, Any]:
     opens = {r["id"]: r for r in rows if r.get("type") == "open"}
-    ends = {r["id"]: r for r in rows if r.get("type") == "settle"}
+    ends = {r["id"]: r for r in rows if r.get("type") in ("settle", "exit")}
     out = []
     for pid, r in opens.items():
         e = ends.get(pid)
@@ -472,7 +574,8 @@ def board(rows: list[dict[str, Any]]) -> dict[str, Any]:
                     )
                 },
                 "pnl": e.get("pnl") if e else None,
-                "status": "open" if not e else ("won" if int(e.get("pnl") or 0) > 0 else "lost"),
+                "status": status(e),
+                "exit_why": e.get("why") if e else None,
             }
         )
     out.sort(key=lambda b: str(b["t"]), reverse=True)
@@ -481,7 +584,7 @@ def board(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "bets": out,
         "settled": len(done),
-        "won": sum(b["status"] == "won" for b in done),
+        "won": sum(str(b["status"]).endswith("won") for b in done),
         "pnl": sum(int(b["pnl"] or 0) for b in done),
         "open": len(out) - len(done),
         "asks": list(reversed(asks))[:60],
