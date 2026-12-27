@@ -202,6 +202,13 @@ class AIBot:
         data = parse(text, {b.id for b in choices})
         self.last_ask[et] = now
         pick = next((b for b in choices if b.id == data["pick"]), None)
+        blocked = ""
+        if pick is not None and data["confidence"] < self.s.min_confidence:
+            blocked = (
+                f"{pick.id} not placed: Claude only rated it {data['confidence']}% to win "
+                f"(needs {self.s.min_confidence}%)"
+            )
+            pick = None
         self.log.write(
             "ask",
             event=et,
@@ -210,7 +217,8 @@ class AIBot:
             mode=self.mode,
             expect_f=data["expect_f"],
             confidence=data["confidence"],
-            pick=pick.text() if pick else "none",
+            pick=pick.text() if pick else ("none - " + blocked if blocked else "none"),
+            blocked=blocked,
             reasoning=data["reasoning"],
             cost_cents=round(cost, 2),
             minutes_left=round((close - now).total_seconds() / 60, 1),

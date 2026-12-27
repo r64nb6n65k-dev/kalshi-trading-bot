@@ -435,3 +435,38 @@ def test_restart_keeps_the_5_min_wait(tmp_path: Path) -> None:
     clock2[0] = NOW + timedelta(minutes=2)
     asyncio.run(bot2.step())
     assert http2.prompts == []
+
+
+def test_long_shot_claude_expects_to_lose_is_not_placed(tmp_path: Path) -> None:
+    # Like NYC tonight: Claude picked a cheap NO it rated 33% to win.
+    bot, k, _, _ = make(
+        tmp_path,
+        {"expect_f": 74.0, "confidence": 33, "pick": pick_id("74 or above", "yes"),
+         "reasoning": "cheap shot, will probably lose"},
+        live=True,
+    )  # fmt: skip
+    asyncio.run(bot.step())
+    assert k.orders == [] and bot.log.rows("open") == []
+    a = bot.log.rows("ask")[0]
+    assert "33% to win" in a["blocked"] and a["pick"].startswith("none")
+
+
+def test_confident_pick_is_placed_and_setting_works(tmp_path: Path) -> None:
+    reply = {
+        "expect_f": 74.0,
+        "confidence": 60,
+        "pick": pick_id("73 or above", "yes"),
+        "reasoning": "x",
+    }
+    bot, _, _, _ = make(tmp_path, reply)
+    asyncio.run(bot.step())
+    assert len(bot.log.rows("open")) == 1
+    bot2, _, _, _ = make(tmp_path / "b", reply, min_confidence=70)
+    asyncio.run(bot2.step())
+    assert bot2.log.rows("open") == []
+
+
+def test_instructions_say_predict_the_winner() -> None:
+    from kalshi_bot.aibot.core import SYSTEM
+
+    assert "PREDICT THE WINNER" in SYSTEM and "No long shots" in SYSTEM

@@ -34,6 +34,7 @@ class Settings:
     recheck_minutes: float = 5.0  # after a "no bet", asks again this often
     contracts: int = 50  # contracts a bet
     dollars: float = 0.0  # most dollars a bet (0 = by contracts)
+    min_confidence: int = 60  # never bet unless Claude rates its pick at least this % to win
     max_price: int = 99  # never pay more than this a contract while buying up (99 = no limit)
     loop_seconds: float = 30.0
     fee_rate: float = 0.07
@@ -178,15 +179,21 @@ How these markets work:
   gap between the two levels; then both lose.
 - Costs shown already include Kalshi's fee.
 
-What matters:
-- Being right. A bet only pays if the temperature does what you expect.
-- Price. Paying 95c to win 5c is rarely worth it; one miss wipes out many wins.
-- Time of day and sky: morning warm-up, afternoon peak, evening cool-down, clouds, fronts.
-- If it's too close to call, pick "none". Skipping is a good answer.
+Your job: PREDICT THE WINNER. Only bet the side you believe will actually win.
+- Pick a bet only if you think it is MORE LIKELY TO WIN THAN LOSE. Never bet on something
+  you expect to lose, no matter how cheap it is. No long shots, no "cheap value" bets.
+- Good bets look like this: the reading is clearly on one side of a line, the trend and
+  time of day say it will stay there (or keep moving that way) through the reading, and the
+  price still leaves a real profit (for example paying 60-85c on a side you're confident in).
+- Don't pay 95c+ to win a few cents; one surprise wipes out many wins. Skip those.
+- Think about time of day and sky: morning warm-up, afternoon peak, evening cool-down,
+  clouds, rain, fronts. How far is the reading from the line, and how fast is it moving?
+- If it's too close to call, pick "none". Skipping is a good answer. You will be asked
+  again a few minutes later, so you can wait for it to get clearer.
 
 Reply with ONLY this JSON:
 {"expect_f": <where the index will be at the reading, one decimal>,
- "confidence": <0-100, how sure you are your pick wins>,
+ "confidence": <0-100, the chance your pick WINS>,
  "pick": "<one bet id from the list, or none>",
  "reasoning": "<2-4 plain sentences, like you'd explain to a friend>"}"""
 
