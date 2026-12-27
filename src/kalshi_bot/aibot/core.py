@@ -173,7 +173,10 @@ temperature be at the reading time, and how sure are you?
 
 How these markets work:
 - Each market settles on Kalshi's temperature index (a blend of nearby airport stations) at the
-  reading time. The index Kalshi shows is about 5 minutes old.
+  reading time. Kalshi only finalizes each minute about 5 minutes later, so the FINAL index is
+  always ~5 minutes behind. You also get the LIVE estimate from those same stations' raw
+  readings for the minutes not finalized yet. The LIVE number is your best view of the
+  temperature right now; use it, and predict forward from its time to the reading time.
 - "X or above" YES pays $1 if the index at the reading is X or more, else $0. NO pays the opposite.
 - A pair (YES on a higher level + NO on a lower level) pays $1 unless the reading lands in the
   gap between the two levels; then both lose.
@@ -199,6 +202,44 @@ Reply with ONLY this JSON:
 
 
 @dataclass
+class LiveMinute:
+    """One minute Kalshi hasn't finalized yet, estimated from its stations' raw readings."""
+
+    t: datetime
+    est_f: float
+    stations: dict[str, float]  # station id -> raw reading (F)
+    expected: int  # how many stations the index uses
+
+
+def live_minutes(points: list[dict[str, Any]]) -> list[LiveMinute]:
+    """From Kalshi's detailed index feed: estimate the minutes it hasn't finalized yet.
+
+    Each station runs a bit warmer/cooler than the blended index, so learn each station's
+    usual gap from the finalized minutes, then average the live readings with those gaps
+    taken out. Works even when only some stations have reported so far."""
+    gaps: dict[str, list[float]] = {}
+    for p in points:
+        if p.get("v") is None or p.get("status") == "incomplete":
+            continue
+        for st in p.get("stations") or []:
+            if st.get("temp_f") is not None and st.get("code") == "ok":
+                gaps.setdefault(st["station_id"], []).append(float(st["temp_f"]) - float(p["v"]))
+    gap = {k: sum(v) / len(v) for k, v in gaps.items()}
+    out = []
+    for p in sorted(points, key=lambda p: int(p.get("t") or 0)):
+        if p.get("status") != "incomplete":
+            continue
+        sts = p.get("stations") or []
+        got = {st["station_id"]: float(st["temp_f"]) for st in sts if st.get("temp_f") is not None}
+        if not got:
+            continue
+        est = sum(t - gap.get(k, 0.0) for k, t in got.items()) / len(got)
+        when = datetime.fromtimestamp(int(p["t"]) / 1000, tz=UTC)
+        out.append(LiveMinute(when, round(est, 2), got, max(len(sts), len(got))))
+    return out
+
+
+@dataclass
 class Picture:
     city: str
     tz: str
@@ -207,6 +248,7 @@ class Picture:
     reading: datetime
     index: list[tuple[datetime, float]] = field(default_factory=list)  # Kalshi index, oldest first
     forecast: list[tuple[datetime, float, str]] = field(default_factory=list)  # NWS hourly
+    live: list[LiveMinute] = field(default_factory=list)  # not-yet-final minutes, oldest first
 
 
 def local(t: datetime, tz: str) -> str:
@@ -221,10 +263,30 @@ def prompt(pic: Picture, ms: list[Market], choices: list[Bet]) -> str:
         f"City: {pic.city}. Now {local(pic.now, pic.tz)} local. Market closes in {mins:.0f} min; "
         f"the reading is at {local(pic.reading, pic.tz)}."
     ]
+    if pic.live:
+        last = pic.live[-1]
+        gap = (pic.reading - last.t).total_seconds() / 60
+        out.append(
+            f"LIVE temperature (Kalshi's own station feed, the same readings the index is built "
+            f"from, not finalized yet): about {last.est_f:.1f}F at {local(last.t, pic.tz)} "
+            f"from {len(last.stations)} of {last.expected} stations. That is {gap:.0f} min "
+            f"before the reading."
+        )
+        out.append(
+            "Live minute by minute: "
+            + ", ".join(f"{local(m.t, pic.tz)} {m.est_f:.1f}" for m in pic.live)
+        )
+        out.append(
+            "Live station readings: "
+            + ", ".join(f"{k} {v:.1f}" for k, v in sorted(last.stations.items()))
+        )
     if pic.index:
         t, v = pic.index[-1]
         age = (pic.now - t).total_seconds() / 60
-        out.append(f"Kalshi index now: {v:.2f}F (that number is {age:.0f} min old).")
+        out.append(
+            f"Last FINAL index: {v:.2f}F at {local(t, pic.tz)} ({age:.0f} min ago)"
+            + ("" if pic.live else " - no live readings came through, so this is the newest.")
+        )
         pts = [p for p in pic.index if (pic.now - p[0]).total_seconds() <= 3 * 3600]
         step = max(1, len(pts) // 18)
         out.append(
