@@ -673,3 +673,22 @@ def test_partial_sell_rest_rides_to_settlement(tmp_path: Path) -> None:
     asyncio.run(bot.step())
     st = bot.log.rows("settle")[0]
     assert st["payout"] == 3000 + (35 * 20 - fee_cents(35, 20))
+
+
+def test_unreadable_reply_is_skipped_counted_and_not_reasked(tmp_path: Path) -> None:
+    bot, _, http, clock = make(tmp_path, {})
+    real_post = http.post
+
+    async def post(*a: Any, **k: Any) -> Any:  # Claude rambles with no JSON
+        r = await real_post(*a, **k)
+        r.body["content"] = [{"type": "text", "text": "Let me think about the stations..."}]
+        return r
+
+    http.post = post  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    a = bot.log.rows("ask")
+    assert len(a) == 1 and a[0]["pick"] == "none" and a[0]["cost_cents"] > 0
+    assert "couldn't read" in a[0]["reasoning"] and bot.log.rows("open") == []
+    clock[0] = NOW + timedelta(minutes=1)
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 1  # waits the usual 5 min, no 30-second loop

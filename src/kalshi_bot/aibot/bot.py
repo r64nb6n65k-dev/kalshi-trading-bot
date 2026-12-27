@@ -241,8 +241,13 @@ class AIBot:
             return
         text_in = prompt(pic, ms, choices)
         text, cost = await self._ask(key, text_in)
-        data = parse(text, {b.id for b in choices})
-        self.last_ask[et] = now
+        self.last_ask[et] = now  # counts even if the reply is unreadable: waits, no re-ask loop
+        try:
+            data = parse(text, {b.id for b in choices})
+        except ValueError:
+            logger.warning("aibot: unreadable Claude reply for %s: %s", et, text[:300])
+            data = {"pick": "none", "confidence": 0, "expect_f": None,
+                    "reasoning": f"couldn't read Claude's reply: {text[:200]}"}  # fmt: skip
         pick = next((b for b in choices if b.id == data["pick"]), None)
         blocked = ""
         if pick is not None and data["confidence"] < self.s.min_confidence:
@@ -287,7 +292,7 @@ class AIBot:
             },
             json={
                 "model": self.s.model,
-                "max_tokens": 700,
+                "max_tokens": 2000,
                 "system": SYSTEM,
                 "messages": [{"role": "user", "content": text_in}],
             },
