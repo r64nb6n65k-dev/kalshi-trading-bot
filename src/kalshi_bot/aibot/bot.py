@@ -214,7 +214,7 @@ class AIBot:
             for r in self.log.rows("ask")
             if str(r.get("t", "")).startswith(day)
         )
-        if spent >= self.s.budget_cents:
+        if self.s.budget_cents and spent >= self.s.budget_cents:
             self.status["error"] = f"daily Claude budget used (${spent / 100:.2f})"
             return
         index = await self._index(series, now)

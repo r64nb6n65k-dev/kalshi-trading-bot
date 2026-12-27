@@ -28,7 +28,7 @@ class Settings:
     """All from the start command / Railway variables (AIBOT_...)."""
 
     model: str = "claude-opus-5-5"
-    budget_cents: int = 300  # most to spend on Claude a day
+    budget_cents: int = 0  # most to spend on Claude a day (0 = no limit)
     max_minutes: float = 25.0  # watches all hour; first asks Claude at this many min left
     min_minutes: float = 0.0  # keeps asking until this many min left (0 = till close)
     recheck_minutes: float = 5.0  # after a "no bet", asks again this often
