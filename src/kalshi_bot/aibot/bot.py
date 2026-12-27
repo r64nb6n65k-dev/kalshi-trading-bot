@@ -222,7 +222,7 @@ class AIBot:
         live = await self._live(series)
         pic = Picture(city, tz, now, close, reading, index, await self._forecast(series, now), live)
         temp_now = live[-1].est_f if live else (index[-1][1] if index else None)
-        choices = bets(ms, temp_now, self.s.contracts, self.s.fee_rate)
+        choices = bets(ms, temp_now, self.s.contracts, self.s.fee_rate, max_price=self.s.max_price)
         if not choices:
             return
         text_in = prompt(pic, ms, choices)

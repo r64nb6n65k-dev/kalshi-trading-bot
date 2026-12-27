@@ -35,7 +35,7 @@ class Settings:
     contracts: int = 50  # contracts a bet
     dollars: float = 0.0  # most dollars a bet (0 = by contracts)
     min_confidence: int = 60  # never bet unless Claude rates its pick at least this % to win
-    max_price: int = 99  # never pay more than this a contract while buying up (99 = no limit)
+    max_price: int = 90  # never buy anything priced above this (cents a contract)
     loop_seconds: float = 30.0
     fee_rate: float = 0.07
     data_dir: str = ""
@@ -130,7 +130,13 @@ class Bet:
 
 
 def bets(
-    ms: list[Market], around: float | None, n: int, rate: float, span: float = 4.0, most: int = 24
+    ms: list[Market],
+    around: float | None,
+    n: int,
+    rate: float,
+    span: float = 4.0,
+    most: int = 24,
+    max_price: int = 99,
 ) -> list[Bet]:
     """What Claude can pick from: single sides and insured pairs near the reading."""
     lad = [(v, m) for v, m in ladder(ms) if around is None or abs(v - around) <= span]
@@ -160,7 +166,7 @@ def bets(
                 )
     for b in out:
         b.cost = sum(p * n + fee_cents(p, n, rate) for _, _, p, _ in b.legs) / n
-    out = [b for b in out if b.cost < 99.5][:most]
+    out = [b for b in out if b.cost < 99.5 and all(p <= max_price for _, _, p, _ in b.legs)][:most]
     for i, b in enumerate(out, 1):
         b.id = f"B{i}"
     return out
@@ -182,17 +188,17 @@ How these markets work:
   gap between the two levels; then both lose.
 - Costs shown already include Kalshi's fee.
 
-Your job: PREDICT THE WINNER. Only bet the side you believe will actually win.
-- Pick a bet only if you think it is MORE LIKELY TO WIN THAN LOSE. Never bet on something
-  you expect to lose, no matter how cheap it is. No long shots, no "cheap value" bets.
-- Good bets look like this: the reading is clearly on one side of a line, the trend and
-  time of day say it will stay there (or keep moving that way) through the reading, and the
-  price still leaves a real profit (for example paying 60-85c on a side you're confident in).
-- Don't pay 95c+ to win a few cents; one surprise wipes out many wins. Skip those.
+Your job: PREDICT THE WINNER. Use everything you're given (the live temperature, the trend,
+each station, time of day, sky, rain, the forecast) and decide which side will win at the
+reading. Then pick that side.
+- Price does not matter. Never pick a side you expect to lose because it's cheap. Just call
+  who wins. (Sides priced above the price limit are left off the list.)
+- Each station reports in whole degrees Celsius, so the index moves in steps. Work out how
+  many stations would have to tick up or down for the reading to cross the line.
 - Think about time of day and sky: morning warm-up, afternoon peak, evening cool-down,
-  clouds, rain, fronts. How far is the reading from the line, and how fast is it moving?
-- If it's too close to call, pick "none". Skipping is a good answer. You will be asked
-  again a few minutes later, so you can wait for it to get clearer.
+  clouds, rain, fronts, and how fast it's moving.
+- If you truly can't tell which side wins, pick "none" and you'll be asked again a few
+  minutes later.
 
 Reply with ONLY this JSON:
 {"expect_f": <where the index will be at the reading, one decimal>,
@@ -225,17 +231,19 @@ def live_minutes(points: list[dict[str, Any]]) -> list[LiveMinute]:
             if st.get("temp_f") is not None and st.get("code") == "ok":
                 gaps.setdefault(st["station_id"], []).append(float(st["temp_f"]) - float(p["v"]))
     gap = {k: sum(v) / len(v) for k, v in gaps.items()}
+    full = max((int(p.get("contributors") or 0) for p in points), default=0)
     out = []
     for p in sorted(points, key=lambda p: int(p.get("t") or 0)):
         if p.get("status") != "incomplete":
             continue
         sts = p.get("stations") or []
         got = {st["station_id"]: float(st["temp_f"]) for st in sts if st.get("temp_f") is not None}
-        if not got:
-            continue
+        expected = max(len(sts), len(got), full, len(gap))
+        if not got or len(got) * 2 < expected:
+            continue  # too few stations in yet: estimate would be off
         est = sum(t - gap.get(k, 0.0) for k, t in got.items()) / len(got)
         when = datetime.fromtimestamp(int(p["t"]) / 1000, tz=UTC)
-        out.append(LiveMinute(when, round(est, 2), got, max(len(sts), len(got))))
+        out.append(LiveMinute(when, round(est, 2), got, expected))
     return out
 
 
