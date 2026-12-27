@@ -140,8 +140,8 @@ def key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test")
 
 
-def pick_id(label: str, side: str) -> str:
-    for b in bets(MARKETS, 73.8, 50, 0.07):
+def pick_id(label: str, side: str, max_price: int = 90) -> str:
+    for b in bets(MARKETS, 73.8, 50, 0.07, max_price=max_price):
         if b.kind == "single" and b.legs[0][3] == label and b.legs[0][1].value == side:
             return b.id
     raise AssertionError("no such bet")
@@ -247,7 +247,7 @@ def test_paper_never_orders(tmp_path: Path) -> None:
 
 
 def test_live_pair_half_fill_is_recorded_honestly(tmp_path: Path) -> None:
-    pair = next(b for b in bets(MARKETS, 73.8, 50, 0.07) if b.kind == "pair")
+    pair = next(b for b in bets(MARKETS, 73.8, 50, 0.07, max_price=90) if b.kind == "pair")
     bot, k, _, _ = make(
         tmp_path, {"expect_f": 74.0, "confidence": 80, "pick": pair.id, "reasoning": "x"}, live=True
     )
@@ -391,7 +391,7 @@ def test_max_price_and_thin_book(tmp_path: Path) -> None:
         {
             "expect_f": 74.0,
             "confidence": 85,
-            "pick": pick_id("73 or above", "yes"),
+            "pick": pick_id("73 or above", "yes", 67),
             "reasoning": "x",
         },
         max_price=67,
@@ -473,7 +473,7 @@ def test_confident_pick_is_placed_and_setting_works(tmp_path: Path) -> None:
 def test_instructions_say_predict_the_winner() -> None:
     from kalshi_bot.aibot.core import SYSTEM
 
-    assert "PREDICT THE WINNER" in SYSTEM and "No long shots" in SYSTEM
+    assert "PREDICT THE WINNER" in SYSTEM and "Price does not matter" in SYSTEM
 
 
 def _detailed(now: datetime) -> dict[str, Any]:
@@ -531,3 +531,37 @@ def test_live_feed_down_still_works(tmp_path: Path) -> None:
     k._request = req  # type: ignore[attr-defined]
     asyncio.run(bot.step())
     assert "no live readings came through" in http.prompts[0]
+
+
+def test_live_minute_with_too_few_stations_is_ignored() -> None:
+    # Like Chicago tonight: "39.8 from 1 of 1 stations" when the index uses 5.
+    from kalshi_bot.aibot.core import live_minutes
+
+    t0 = int(NOW.timestamp() * 1000)
+    ids = ["KARR", "KDPA", "KMDW", "KORD", "KPWK"]
+    final = {
+        "t": t0 - 600_000,
+        "v": 38.0,
+        "status": "normal",
+        "contributors": 5,
+        "stations": [{"station_id": s, "code": "ok", "temp_f": 38.0} for s in ids],
+    }
+    thin = {
+        "t": t0 - 60_000,
+        "status": "incomplete",
+        "stations": [{"station_id": "KDPA", "code": "pending", "temp_f": 37.4}],
+    }
+    sts = [{"station_id": s, "code": "pending", "temp_f": 37.4} for s in ids[:3]]
+    full = {"t": t0, "status": "incomplete", "stations": sts}
+    live = live_minutes([final, thin, full])
+    assert [m.t for m in live] == [datetime.fromtimestamp(t0 / 1000, tz=UTC)]
+    assert live[0].expected == 5 and len(live[0].stations) == 3
+
+
+def test_nothing_above_90c_is_offered_or_bought(tmp_path: Path) -> None:
+    offered = bets(MARKETS, 73.8, 50, 0.07, max_price=90)
+    assert offered and all(p <= 90 for b in offered for _, _, p, _ in b.legs)
+    assert any(p > 90 for b in bets(MARKETS, 73.8, 50, 0.07) for _, _, p, _ in b.legs)
+    bot, _, http, _ = make(tmp_path, {"pick": "none", "reasoning": "x"})
+    asyncio.run(bot.step())
+    assert "@97c" not in http.prompts[0] and "@66c" in http.prompts[0]
