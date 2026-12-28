@@ -242,6 +242,15 @@ class AIBot:
                 f"(needs {self.s.min_confidence}%)"
             )
             pick = None
+        elif pick is not None and self.s.skip_half and data.get("size") == "half":
+            blocked = f"{pick.id} not placed: Claude called it a close call (half) - sitting out"
+            pick = None
+        elif pick is not None and self.s.beat_price and data["confidence"] <= pick.cost:
+            blocked = (
+                f"{pick.id} not placed: Claude rated it {data['confidence']}% to win but it costs "
+                f"{pick.cost:.1f}c a contract with fees - not worth the price"
+            )
+            pick = None
         self.log.write(
             "ask",
             event=et,
@@ -326,6 +335,15 @@ class AIBot:
             n = lo
         if n < 1:
             self.log.write("skip", event=et, city=city, why="too small")
+            return
+        if s.beat_price and cost_of(n) >= data["confidence"] * n:
+            self.log.write(
+                "skip",
+                event=et,
+                city=city,
+                why=f"price moved: {cost_of(n) / n:.1f}c a contract is no longer under "
+                f"Claude's {data['confidence']}%",
+            )
             return
         prices = [walk(lad, n, s.fee_rate)[1] for lad in ladders]  # highest price needed
         legs: list[dict[str, Any]] = []
