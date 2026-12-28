@@ -37,6 +37,8 @@ class Settings:
     min_confidence: int = 60  # never bet unless Claude rates its pick at least this % to win
     max_price: int = 75  # never buy anything priced above this (cents a contract)
     max_slip: int = 2  # pay at most this many cents above the price Claude saw
+    skip_half: int = 1  # 1 = sit out Claude's "half" calls (one tick could flip it); 0 = bet half
+    beat_price: int = 1  # 1 = only bet when Claude's % beats the cost a contract, fees in
     loop_seconds: float = 30.0
     fee_rate: float = 0.07
     data_dir: str = ""

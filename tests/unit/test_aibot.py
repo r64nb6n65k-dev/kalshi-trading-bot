@@ -458,14 +458,14 @@ def test_long_shot_claude_expects_to_lose_is_not_placed(tmp_path: Path) -> None:
 def test_confident_pick_is_placed_and_setting_works(tmp_path: Path) -> None:
     reply = {
         "expect_f": 74.0,
-        "confidence": 60,
+        "confidence": 80,
         "pick": pick_id("73 or above", "yes"),
         "reasoning": "x",
     }
     bot, _, _, _ = make(tmp_path, reply)
     asyncio.run(bot.step())
     assert len(bot.log.rows("open")) == 1
-    bot2, _, _, _ = make(tmp_path / "b", reply, min_confidence=70)
+    bot2, _, _, _ = make(tmp_path / "b", reply, min_confidence=85)
     asyncio.run(bot2.step())
     assert bot2.log.rows("open") == []
 
@@ -585,7 +585,7 @@ def test_wont_chase_more_than_2c_above_claudes_price(tmp_path: Path) -> None:
 def test_half_size_when_claude_says_its_on_the_line(tmp_path: Path) -> None:
     reply = {"expect_f": 74.0, "confidence": 70, "pick": pick_id("73 or above", "yes"),
              "size": "half", "reasoning": "one station tick flips it"}  # fmt: skip
-    bot, _, _, _ = make(tmp_path, reply)
+    bot, _, _, _ = make(tmp_path, reply, skip_half=0)
     asyncio.run(bot.step())
     o = bot.log.rows("open")[0]
     assert o["legs"][0]["n"] == 25 and o["size"] == "half"
@@ -627,3 +627,28 @@ def test_no_daily_claude_limit_by_default(tmp_path: Path) -> None:
     bot.log.write("ask", event="X", cost_cents=100000, t=NOW.isoformat())
     asyncio.run(bot.step())
     assert len(http.prompts) == 1
+
+
+def test_sits_out_half_calls_by_default(tmp_path: Path) -> None:
+    reply = {"expect_f": 74.0, "confidence": 80, "pick": pick_id("73 or above", "yes"),
+             "size": "half", "reasoning": "one station tick flips it"}  # fmt: skip
+    bot, _, _, _ = make(tmp_path, reply)
+    asyncio.run(bot.step())
+    assert bot.log.rows("open") == []
+    assert "close call" in bot.log.rows("ask")[0]["blocked"]
+
+
+def test_only_bets_when_confidence_beats_the_price(tmp_path: Path) -> None:
+    # 73 or above YES costs 66c + fee (~67.6c a contract)
+    reply = {"expect_f": 74.0, "confidence": 67, "pick": pick_id("73 or above", "yes"),
+             "size": "full", "reasoning": "x"}  # fmt: skip
+    bot, _, _, _ = make(tmp_path, reply)
+    asyncio.run(bot.step())
+    assert bot.log.rows("open") == []
+    assert "not worth the price" in bot.log.rows("ask")[0]["blocked"]
+    bot2, _, _, _ = make(tmp_path / "b", {**reply, "confidence": 70})
+    asyncio.run(bot2.step())
+    assert len(bot2.log.rows("open")) == 1
+    bot3, _, _, _ = make(tmp_path / "c", reply, beat_price=0)
+    asyncio.run(bot3.step())
+    assert len(bot3.log.rows("open")) == 1
