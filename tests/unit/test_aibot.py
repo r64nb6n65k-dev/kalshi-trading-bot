@@ -725,3 +725,9 @@ def test_does_not_re_ask_when_nothing_changed(tmp_path: Path) -> None:
     nudge(k)  # a price moved
     asyncio.run(bot.step())
     assert len(http.prompts) == 2
+
+
+def test_instructions_warn_about_big_gaps_with_the_market() -> None:
+    from kalshi_bot.aibot.core import SYSTEM
+
+    assert "the price is information" in SYSTEM and "9 of 23" in SYSTEM
