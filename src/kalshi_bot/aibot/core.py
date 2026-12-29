@@ -38,6 +38,8 @@ class Settings:
     max_price: int = 75  # never buy anything priced above this (cents a contract)
     max_slip: int = 2  # pay at most this many cents above the price Claude saw
     cities: str = "LA,Chicago,Miami"  # which cities to trade (NYC, Chicago, Miami, LA)
+    cooldown_from: int = 15  # from this hour (city's own clock) to midnight, no YES bets -
+    cooldown_to: int = 24  # betting it stays above while it cools lost money. from=to turns it off
     skip_half: int = 1  # 1 = sit out Claude's "half" calls (one tick could flip it); 0 = bet half
     beat_price: int = 1  # 1 = only bet when Claude's % beats the cost a contract, fees in
     loop_seconds: float = 30.0

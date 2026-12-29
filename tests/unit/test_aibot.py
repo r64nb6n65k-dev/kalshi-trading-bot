@@ -131,6 +131,7 @@ def make(
     tmp: Path, reply: dict[str, Any], live: bool = False, **kw: Any
 ) -> tuple[AIBot, FakeK, FakeHttp, list[datetime]]:
     k, http, clock = FakeK(), FakeHttp(reply), [NOW]
+    kw = {"cooldown_from": 0, "cooldown_to": 0, **kw}  # cool-down off unless a test sets it
     bot = AIBot(k, Settings(**kw), Log(tmp), live=live, http=http, now_fn=lambda: clock[0])
     return bot, k, http, clock
 
@@ -674,3 +675,19 @@ def test_cities_setting_leaves_nyc_out_by_default(tmp_path: Path) -> None:
     assert "KXTEMPNYCHS" not in seen and {"KXTEMPMIAH", "KXTEMPLAXHS", "KXTEMPCHIHS"} <= set(seen)
     bot2, k2, _, _ = make(tmp_path / "b", {}, cities="nyc, Miami")
     assert set(series_checked(bot2, k2)) == {"KXTEMPNYCHS", "KXTEMPMIAH"}
+
+
+def test_evening_cooldown_only_offers_no_bets(tmp_path: Path) -> None:
+    reply = {"expect_f": 74.0, "confidence": 80, "pick": pick_id("73 or above", "yes"),
+             "size": "full", "reasoning": "x"}  # fmt: skip
+    assert (Settings().cooldown_from, Settings().cooldown_to) == (15, 24)
+    # whole day counted as cool-down: the YES side isn't offered, so nothing is bought
+    bot, _, _, _ = make(tmp_path, reply, cooldown_from=0, cooldown_to=24)
+    asyncio.run(bot.step())
+    assert bot.log.rows("open") == []
+    asks = bot.log.rows("ask")
+    assert not asks or all("yes" not in a["choices"].lower() for a in asks if "choices" in a)
+    # outside the cool-down the same YES bet goes through
+    bot2, _, _, _ = make(tmp_path / "b", reply, cooldown_from=0, cooldown_to=0)
+    asyncio.run(bot2.step())
+    assert len(bot2.log.rows("open")) == 1

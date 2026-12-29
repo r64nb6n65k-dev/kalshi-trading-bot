@@ -10,6 +10,7 @@ import logging
 import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -226,6 +227,9 @@ class AIBot:
         pic = Picture(city, tz, now, close, reading, index, await self._forecast(series, now), live)
         temp_now = live[-1].est_f if live else (index[-1][1] if index else None)
         choices = bets(ms, temp_now, self.s.contracts, self.s.fee_rate, max_price=self.s.max_price)
+        if self.s.cooldown_from <= now.astimezone(ZoneInfo(tz)).hour < self.s.cooldown_to:
+            # evening cool-down: only bets that it ends below (NO)
+            choices = [b for b in choices if all(leg[1] == Side.NO for leg in b.legs)]
         if not choices:
             return
         text_in = prompt(pic, ms, choices)
