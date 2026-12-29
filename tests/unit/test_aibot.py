@@ -655,6 +655,28 @@ def test_only_bets_when_confidence_beats_the_price(tmp_path: Path) -> None:
     assert len(bot3.log.rows("open")) == 1
 
 
+def test_cities_setting_leaves_nyc_out_by_default(tmp_path: Path) -> None:
+    assert Settings().cities == "LA,Chicago,Miami"
+
+    def series_checked(bot: AIBot, k: Any) -> list[str]:
+        seen: list[str] = []
+        real = k.get_all_markets
+
+        async def spy(**p: Any) -> Any:
+            seen.append(p.get("series_ticker", ""))
+            return await real(**p)
+
+        k.get_all_markets = spy
+        asyncio.run(bot.step())
+        return seen
+
+    bot, k, _, _ = make(tmp_path, {})
+    seen = series_checked(bot, k)
+    assert "KXTEMPNYCHS" not in seen and {"KXTEMPMIAH", "KXTEMPLAXHS", "KXTEMPCHIHS"} <= set(seen)
+    bot2, k2, _, _ = make(tmp_path / "b", {}, cities="nyc, Miami")
+    assert set(series_checked(bot2, k2)) == {"KXTEMPNYCHS", "KXTEMPMIAH"}
+
+
 def test_evening_cooldown_only_offers_no_bets(tmp_path: Path) -> None:
     reply = {"expect_f": 74.0, "confidence": 80, "pick": pick_id("73 or above", "yes"),
              "size": "full", "reasoning": "x"}  # fmt: skip

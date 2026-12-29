@@ -156,7 +156,10 @@ class AIBot:
         except Exception as exc:
             logger.exception("aibot: settle failed")
             self.status["error"] = f"settle: {exc}"[:200]
+        wanted = {c.strip().lower() for c in self.s.cities.split(",") if c.strip()}
         for series in CITIES:
+            if CITIES[series][0].lower() not in wanted:
+                continue
             try:
                 await self._city(series, now)
             except Exception as exc:
