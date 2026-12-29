@@ -131,7 +131,13 @@ def make(
     tmp: Path, reply: dict[str, Any], live: bool = False, **kw: Any
 ) -> tuple[AIBot, FakeK, FakeHttp, list[datetime]]:
     k, http, clock = FakeK(), FakeHttp(reply), [NOW]
-    kw = {"cooldown_from": 0, "cooldown_to": 0, **kw}  # cool-down off unless a test sets it
+    kw = {
+        "cooldown_from": 0,
+        "cooldown_to": 0,
+        "predawn_from": 0,
+        "predawn_to": 0,
+        **kw,
+    }  # cool-down off unless a test sets it
     bot = AIBot(k, Settings(**kw), Log(tmp), live=live, http=http, now_fn=lambda: clock[0])
     return bot, k, http, clock
 
@@ -691,3 +697,12 @@ def test_evening_cooldown_only_offers_no_bets(tmp_path: Path) -> None:
     bot2, _, _, _ = make(tmp_path / "b", reply, cooldown_from=0, cooldown_to=0)
     asyncio.run(bot2.step())
     assert len(bot2.log.rows("open")) == 1
+
+
+def test_no_yes_bets_before_sunrise(tmp_path: Path) -> None:
+    assert (Settings().predawn_from, Settings().predawn_to) == (4, 6)
+    reply = {"expect_f": 74.0, "confidence": 80, "pick": pick_id("73 or above", "yes"),
+             "size": "full", "reasoning": "x"}  # fmt: skip
+    bot, _, _, _ = make(tmp_path, reply, predawn_from=0, predawn_to=24)
+    asyncio.run(bot.step())
+    assert bot.log.rows("open") == []
