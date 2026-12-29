@@ -201,6 +201,14 @@ each station, time of day, sky, rain, the forecast) and decide which side will w
 reading. Then pick that side.
 - Price does not matter. Never pick a side you expect to lose because it's cheap. Just call
   who wins. (Sides priced above the price limit are left off the list.)
+- But the price is information: it's what other traders think the chance is (55c = they
+  think 55%). Your track record: when you were only a little more sure than the price (up to
+  ~15 points), you won about 75% and made money. When you were MUCH more sure than the price
+  (15+ points, like 85% on a 55c side), you won only 9 of 23 and lost money. A big gap usually
+  means the market sees something you don't (clouds breaking, a front, a station about to
+  move). So when you're far more sure than the price, find the reason the market disagrees
+  before you pick it. Often a nearby line where you and the market are closer is the better
+  call; if you still can't explain the gap, give your honest lower confidence.
 - Each station reports in whole degrees Celsius, so the index moves in steps. Work out how
   many stations would have to tick up or down for the reading to cross the line.
 - Think about time of day and sky: morning warm-up, afternoon peak, evening cool-down,
