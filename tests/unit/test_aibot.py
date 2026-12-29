@@ -412,8 +412,13 @@ def test_max_price_and_thin_book(tmp_path: Path) -> None:
     assert bot.log.rows("open")[0]["legs"][0]["n"] == 25  # stops at 67c: only 25 for sale
 
 
+def nudge(k: Any) -> None:
+    """Move every price 1c, as a live market would between asks."""
+    k.ms = [m.model_copy(update={"yes_ask": min((m.yes_ask or 0) + 1, 98)}) for m in k.ms]
+
+
 def test_after_no_bet_asks_again_every_5_min_till_close(tmp_path: Path) -> None:
-    bot, _, http, clock = make(
+    bot, k, http, clock = make(
         tmp_path, {"expect_f": 73.0, "confidence": 40, "pick": "none", "reasoning": "close call"}
     )
     clock[0] = CLOSE - timedelta(minutes=26)
@@ -421,17 +426,19 @@ def test_after_no_bet_asks_again_every_5_min_till_close(tmp_path: Path) -> None:
     assert http.prompts == []  # 26 min left: only watching
     for left, asks in [(25, 1), (23, 1), (20, 2), (17, 2), (15, 3), (10, 4), (5, 5), (0.5, 5)]:
         clock[0] = CLOSE - timedelta(minutes=left)
+        nudge(k)
         asyncio.run(bot.step())
         assert len(http.prompts) == asks, left
     assert bot.log.rows("open") == []
 
 
 def test_no_bet_then_bet_then_stops(tmp_path: Path) -> None:
-    bot, _, http, clock = make(tmp_path, {"pick": "none", "reasoning": "wait"})
+    bot, k, http, clock = make(tmp_path, {"pick": "none", "reasoning": "wait"})
     asyncio.run(bot.step())
     http.reply = {"expect_f": 74.0, "confidence": 85, "pick": pick_id("73 or above", "yes"),
                   "reasoning": "now it's clear"}  # fmt: skip
     clock[0] = NOW + timedelta(minutes=5)
+    nudge(k)
     asyncio.run(bot.step())
     assert len(bot.log.rows("open")) == 1
     clock[0] = NOW + timedelta(minutes=10)
@@ -706,3 +713,15 @@ def test_no_yes_bets_before_sunrise(tmp_path: Path) -> None:
     bot, _, _, _ = make(tmp_path, reply, predawn_from=0, predawn_to=24)
     asyncio.run(bot.step())
     assert bot.log.rows("open") == []
+
+
+def test_does_not_re_ask_when_nothing_changed(tmp_path: Path) -> None:
+    bot, k, http, clock = make(tmp_path, {"pick": "none", "reasoning": "flat"})
+    asyncio.run(bot.step())
+    clock[0] = NOW + timedelta(minutes=5)
+    asyncio.run(bot.step())  # same stations, same prices: no new ask
+    assert len(http.prompts) == 1
+    assert "nothing changed" in bot.status["cities"]["Miami"]
+    nudge(k)  # a price moved
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 2

@@ -74,6 +74,7 @@ class AIBot:
         self.mode = "live" if live else "paper"
         self.bet_on: set[str] = set()  # markets it already bet: done for that hour
         self.last_ask: dict[str, datetime] = {}  # when it last asked Claude, per market
+        self.last_seen: dict[str, tuple[Any, ...]] = {}  # stations + prices at the last ask
         self.open: dict[str, dict[str, Any]] = {}
         self.index_ids: dict[str, str] = {}
         self._nws: dict[str, tuple[datetime, Any]] = {}
@@ -236,6 +237,18 @@ class AIBot:
             choices = [b for b in choices if all(leg[1] == Side.NO for leg in b.legs)]
         if not choices:
             return
+        seen = (
+            tuple(sorted(live[-1].stations.items())) if live else (index[-1][1] if index else None),
+            tuple((b.id, b.cost) for b in choices),
+        )
+        if self.last_seen.get(et) == seen:
+            # nothing moved since Claude last passed: don't pay to ask the same question again
+            self.status["cities"][city] = (
+                f"{et}: no bet yet, nothing changed since Claude's last look - "
+                "asks again when a station or price moves"
+            )
+            return
+        self.last_seen[et] = seen
         text_in = prompt(pic, ms, choices)
         text, cost = await self._ask(key, text_in)
         self.last_ask[et] = now  # counts even if the reply is unreadable: waits, no re-ask loop
