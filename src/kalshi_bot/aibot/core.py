@@ -45,6 +45,7 @@ class Settings:
     late_minutes: float = 13  # always one more ask at or under this many min left, even if flat
     scorecard: int = 1  # 1 = judge each pick by Claude's REAL hit rate at that confidence level
     score_margin: float = 5  # real hit rate must beat the cost a contract by this many points
+    score_floor: int = 50  # never bet a side Claude itself rates under this (it expects a loss)
     skip_half: int = 1  # 1 = sit out Claude's "half" calls (one tick could flip it); 0 = bet half
     beat_price: int = 1  # 1 = only bet when Claude's % beats the cost a contract, fees in
     loop_seconds: float = 30.0
