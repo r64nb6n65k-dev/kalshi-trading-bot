@@ -85,6 +85,12 @@ class FakeHttp:
         self.reply, self.prompts = reply, []
 
     async def get(self, url: str) -> Any:
+        if "/observations/latest" in url:
+            code = url.split("/stations/")[1].split("/")[0]
+            temp = {"KMIA": 22.4, "KFLL": 22.6}.get(code)
+            props = {"timestamp": (NOW - timedelta(minutes=7)).isoformat(),
+                     "temperature": {"value": temp}}  # fmt: skip
+            return _Resp(200, {"properties": props})
         if "/points/" in url:
             body = {"properties": {"forecastHourly": "https://api.weather.gov/fc"}}
         else:
@@ -745,3 +751,30 @@ def test_flat_market_still_gets_one_late_look(tmp_path: Path) -> None:
     clock[0] = CLOSE - timedelta(minutes=5)
     asyncio.run(bot.step())
     assert len(http.prompts) == 2  # still flat after that: no more
+
+
+def test_runs_shows_flip_flopping_stations() -> None:
+    from kalshi_bot.aibot.core import runs
+
+    assert runs([60.8, 60.8, 59.0, 60.8, 60.8, 60.8]) == "60.8x2 59.0 60.8x3"
+
+
+def test_claude_gets_each_station_history_and_weather_service_reading(tmp_path: Path) -> None:
+    bot, k, http, _ = make(tmp_path, {"pick": "none", "reasoning": "x"})
+
+    async def req(method: str, path: str, params: Any = None) -> Any:
+        return _detailed(NOW)
+
+    k._request = req  # type: ignore[attr-defined]
+    asyncio.run(bot.step())
+    p = http.prompts[0]
+    assert "Each station, last 15 min" in p and "KMIA 74.3x10" in p
+    assert "Weather service latest report per station" in p
+    assert "KMIA 22.4C (72.3F) at 3:18 PM" in p and "KFLL 22.6C" in p
+    assert "fragile stations" in SYSTEM_TEXT()
+
+
+def SYSTEM_TEXT() -> str:
+    from kalshi_bot.aibot.core import SYSTEM
+
+    return SYSTEM

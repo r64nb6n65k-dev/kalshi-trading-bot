@@ -24,6 +24,7 @@ from kalshi_bot.aibot.core import (
     live_minutes,
     parse,
     prompt,
+    station_history,
 )
 from kalshi_bot.exchange.models import Action, Market, OrderRequest, OrderType, Side, TimeInForce
 from kalshi_bot.weather import analyst
@@ -108,24 +109,47 @@ class AIBot:
         return []
 
     async def _live(self, series: str) -> list[Any]:
+        live, _ = await self._live_and_history(series, self.now_fn())
+        return live
+
+    async def _live_and_history(self, series: str, now: datetime) -> tuple[list[Any], Any]:
         """Kalshi's detailed feed for the last 30 min: raw station readings for the minutes
         it hasn't finalized yet (plus finalized ones to learn each station's usual gap)."""
         cid = self.index_ids.get(series)
         req = getattr(self.k, "_request", None)
         if not cid or req is None:
-            return []
+            return [], {}
         try:
             data = await req(
                 "GET", f"/live_data/weather/{cid}", params={"last_sec": 1800, "detailed": "true"}
             )
         except Exception as exc:
             logger.warning("aibot: live feed for %s failed: %s", series, exc)
-            return []
-        return live_minutes(data.get("timeseries") or [])
+            return [], {}
+        pts = data.get("timeseries") or []
+        return live_minutes(pts), station_history(pts, now)
 
-    async def _get(self, url: str) -> Any:
+    async def _obs(self, stations: list[str], now: datetime) -> dict[str, tuple[datetime, float]]:
+        """The weather service's latest report for each station (finer than whole C)."""
+        out: dict[str, tuple[datetime, float]] = {}
+        for sid in stations:
+            code = sid[:-2] if sid.endswith("1M") else sid
+            try:
+                data = await self._get(
+                    f"https://api.weather.gov/stations/{code}/observations/latest", ttl=120
+                )
+                prop = data.get("properties") or {}
+                c = (prop.get("temperature") or {}).get("value")
+                t = parse_ts(prop.get("timestamp"))
+            except Exception:
+                continue
+            if c is not None and t is not None and (now - t).total_seconds() <= 75 * 60:
+                out[code] = (t, float(c))
+        return out
+
+    async def _get(self, url: str, ttl: float = 900) -> Any:
         hit = self._nws.get(url)
-        if hit and (self.now_fn() - hit[0]).total_seconds() < 900:
+        if hit and (self.now_fn() - hit[0]).total_seconds() < ttl:
             return hit[1]
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": "kalshi-aibot"})
@@ -225,8 +249,9 @@ class AIBot:
             return
         index = await self._index(series, now)
         reading = (close + timedelta(minutes=30)).replace(minute=0, second=0, microsecond=0)
-        live = await self._live(series)
+        live, history = await self._live_and_history(series, now)
         pic = Picture(city, tz, now, close, reading, index, await self._forecast(series, now), live)
+        pic.history = history
         temp_now = live[-1].est_f if live else (index[-1][1] if index else None)
         choices = bets(ms, temp_now, self.s.contracts, self.s.fee_rate, max_price=self.s.max_price)
         hour = now.astimezone(ZoneInfo(tz)).hour
@@ -252,6 +277,7 @@ class AIBot:
             )
             return
         self.last_seen[et] = seen
+        pic.obs = await self._obs(sorted(history or (live[-1].stations if live else {})), now)
         if late:
             self.late_look.add(et)
         text_in = prompt(pic, ms, choices)
