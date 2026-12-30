@@ -75,6 +75,7 @@ class AIBot:
         self.bet_on: set[str] = set()  # markets it already bet: done for that hour
         self.last_ask: dict[str, datetime] = {}  # when it last asked Claude, per market
         self.last_seen: dict[str, tuple[Any, ...]] = {}  # stations + prices at the last ask
+        self.late_look: set[str] = set()  # markets Claude has seen with <= late_minutes left
         self.open: dict[str, dict[str, Any]] = {}
         self.index_ids: dict[str, str] = {}
         self._nws: dict[str, tuple[datetime, Any]] = {}
@@ -241,14 +242,18 @@ class AIBot:
             tuple(sorted(live[-1].stations.items())) if live else (index[-1][1] if index else None),
             tuple((b.id, b.cost) for b in choices),
         )
-        if self.last_seen.get(et) == seen:
-            # nothing moved since Claude last passed: don't pay to ask the same question again
+        late = (close - now).total_seconds() / 60 <= self.s.late_minutes
+        if self.last_seen.get(et) == seen and not (late and et not in self.late_look):
+            # nothing moved since Claude last passed: don't pay to ask the same question again.
+            # (It always gets one more look near the end - less time left can make a call clear.)
             self.status["cities"][city] = (
                 f"{et}: no bet yet, nothing changed since Claude's last look - "
                 "asks again when a station or price moves"
             )
             return
         self.last_seen[et] = seen
+        if late:
+            self.late_look.add(et)
         text_in = prompt(pic, ms, choices)
         text, cost = await self._ask(key, text_in)
         self.last_ask[et] = now  # counts even if the reply is unreadable: waits, no re-ask loop

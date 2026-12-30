@@ -731,3 +731,17 @@ def test_instructions_warn_about_big_gaps_with_the_market() -> None:
     from kalshi_bot.aibot.core import SYSTEM
 
     assert "the price is information" in SYSTEM and "9 of 23" in SYSTEM
+
+
+def test_flat_market_still_gets_one_late_look(tmp_path: Path) -> None:
+    bot, _, http, clock = make(tmp_path, {"pick": "none", "reasoning": "flat"})
+    for left in (25, 20, 15):
+        clock[0] = CLOSE - timedelta(minutes=left)
+        asyncio.run(bot.step())
+    assert len(http.prompts) == 1  # nothing changed: 20 and 15 min asks skipped
+    clock[0] = CLOSE - timedelta(minutes=10)
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 2  # one late look at <= 13 min
+    clock[0] = CLOSE - timedelta(minutes=5)
+    asyncio.run(bot.step())
+    assert len(http.prompts) == 2  # still flat after that: no more
