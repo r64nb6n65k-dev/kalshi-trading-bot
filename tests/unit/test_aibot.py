@@ -819,3 +819,17 @@ def test_scorecard_lets_a_cheap_side_through_that_the_60_floor_blocked(tmp_path:
     bot2, _, _, _ = make(tmp_path / "b", reply, scorecard=0)
     asyncio.run(bot2.step())
     assert bot2.log.rows("open") == []  # old way: under 60% is blocked
+
+
+def test_scorecard_never_bets_a_side_claude_expects_to_lose(tmp_path: Path) -> None:
+    assert Settings().score_floor == 50
+    cheap = next(b for b in _choices() if b.cost < 45)
+    reply = {"expect_f": 74.0, "confidence": 27, "pick": cheap.id, "size": "full",
+             "reasoning": "x"}  # fmt: skip
+    bot, _, _, _ = make(tmp_path, reply, scorecard=1)
+    asyncio.run(bot.step())
+    assert bot.log.rows("open") == []
+    assert "expects this side to lose" in bot.log.rows("ask")[0]["blocked"]
+    bot2, _, _, _ = make(tmp_path / "b", {**reply, "confidence": 55}, scorecard=1)
+    asyncio.run(bot2.step())
+    assert len(bot2.log.rows("open")) == 1  # 55% on a cheap side still goes through

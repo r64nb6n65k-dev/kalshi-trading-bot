@@ -310,6 +310,12 @@ class AIBot:
                     f"{pick.id} not placed: Claude called it a close call (half) - sitting out"
                 )
                 pick = None
+            elif data["confidence"] < self.s.score_floor:
+                blocked = (
+                    f"{pick.id} not placed: Claude only rated it {data['confidence']}% "
+                    f"(under {self.s.score_floor}% means it expects this side to lose)"
+                )
+                pick = None
             elif real <= pick.cost + self.s.score_margin:
                 blocked = (
                     f"{pick.id} not placed: Claude said {data['confidence']}%, but "
