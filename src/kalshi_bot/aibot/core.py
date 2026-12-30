@@ -43,6 +43,8 @@ class Settings:
     predawn_from: int = 4  # and again before sunrise (city's own clock), no YES bets -
     predawn_to: int = 6  # still cooling then; all 3 YES bets lost. from=to turns it off
     late_minutes: float = 13  # always one more ask at or under this many min left, even if flat
+    scorecard: int = 1  # 1 = judge each pick by Claude's REAL hit rate at that confidence level
+    score_margin: float = 5  # real hit rate must beat the cost a contract by this many points
     skip_half: int = 1  # 1 = sit out Claude's "half" calls (one tick could flip it); 0 = bet half
     beat_price: int = 1  # 1 = only bet when Claude's % beats the cost a contract, fees in
     loop_seconds: float = 30.0
@@ -65,6 +67,87 @@ class Settings:
             return Path(self.data_dir)
         vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
         return Path(vol) / "aibot" if vol else Path("./data/aibot")
+
+
+SCORE_BUCKETS = ((0, 60), (60, 70), (70, 80), (80, 101))
+# Claude's first pick per market Dec 26-30 (placed or blocked), scored on how it settled:
+SCORE_SEED = [[27, 49], [37, 64], [20, 25], [15, 27]]  # [won, picks] per bucket
+
+
+class Scorecard:
+    """Claude's real hit rate at each confidence level. Starts from the Dec 26-30 record and
+    keeps learning: every market Claude picks a side on is scored once it settles."""
+
+    def __init__(self, folder: Path) -> None:
+        folder.mkdir(parents=True, exist_ok=True)
+        self.file = folder / "scorecard.json"
+        data: dict[str, Any] = {}
+        if self.file.exists():
+            try:
+                data = json.loads(self.file.read_text())
+            except ValueError:
+                data = {}
+        self.counts: list[list[int]] = data.get("counts") or [list(c) for c in SCORE_SEED]
+        self.pending: dict[str, dict[str, Any]] = data.get("pending") or {}
+        self.done: list[str] = data.get("done") or []
+
+    def save(self) -> None:
+        self.file.write_text(
+            json.dumps({"counts": self.counts, "pending": self.pending, "done": self.done[-2000:]})
+        )
+
+    @staticmethod
+    def bucket(conf: float) -> int:
+        return (
+            next(i for i, (lo, hi) in enumerate(SCORE_BUCKETS) if lo <= conf < hi)
+            if (0 <= conf < 101)
+            else 0
+        )
+
+    def rate(self, conf: float) -> float:
+        won, n = self.counts[self.bucket(conf)]
+        return 100.0 * won / n if n else float(conf)
+
+    def label(self, conf: float) -> str:
+        b = self.bucket(conf)
+        lo, hi = SCORE_BUCKETS[b]
+        won, n = self.counts[b]
+        rng = f"under {hi}%" if lo == 0 else (f"{lo}%+" if hi > 100 else f"{lo}-{hi - 1}%")
+        return f"its {rng} calls have really won {self.rate(conf):.0f}% ({won} of {n})"
+
+    def note(self, event: str, ticker: str, side: str, conf: float) -> None:
+        """First pick Claude makes in a market (placed or not) gets scored when it settles."""
+        if event in self.pending or event in self.done:
+            return
+        self.pending[event] = {"ticker": ticker, "side": side, "conf": conf}
+        self.save()
+
+    async def settle(self, k: Any) -> None:
+        changed = False
+        for event, p in list(self.pending.items()):
+            try:
+                m = await k.get_market(p["ticker"])
+            except Exception:
+                continue
+            res = str(getattr(m, "result", "") or "").lower()
+            if res not in ("yes", "no"):
+                continue
+            b = self.bucket(float(p["conf"]))
+            self.counts[b][0] += int(res == p["side"])
+            self.counts[b][1] += 1
+            self.done.append(event)
+            del self.pending[event]
+            changed = True
+        if changed:
+            self.save()
+
+    def summary(self) -> str:
+        out = []
+        for (lo, hi), (w, n) in zip(SCORE_BUCKETS, self.counts, strict=True):
+            if n:
+                rng = f"<{hi}" if lo == 0 else (f"{lo}+" if hi > 100 else f"{lo}-{hi - 1}")
+                out.append(f"says {rng}%: won {100 * w / n:.0f}% of {n}")
+        return " · ".join(out)
 
 
 class Log:
