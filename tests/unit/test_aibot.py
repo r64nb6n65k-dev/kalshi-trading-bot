@@ -142,6 +142,7 @@ def make(
         "cooldown_to": 0,
         "predawn_from": 0,
         "predawn_to": 0,
+        "scorecard": 0,
         **kw,
     }  # cool-down off unless a test sets it
     bot = AIBot(k, Settings(**kw), Log(tmp), live=live, http=http, now_fn=lambda: clock[0])
@@ -778,3 +779,43 @@ def SYSTEM_TEXT() -> str:
     from kalshi_bot.aibot.core import SYSTEM
 
     return SYSTEM
+
+
+def _choices() -> list[Any]:
+    return [b for b in bets(MARKETS, 73.8, 50, 0.07, max_price=75) if b.kind == "single"]
+
+
+def test_scorecard_judges_by_real_hit_rate_and_learns(tmp_path: Path) -> None:
+    from kalshi_bot.aibot.core import Scorecard
+
+    assert Settings().scorecard == 1 and Settings().score_margin == 5
+    # 73 or above YES costs ~67.6c. Claude says 85%, but its 80%+ calls have won 15 of 27 (56%)
+    reply = {"expect_f": 74.0, "confidence": 85, "pick": pick_id("73 or above", "yes"),
+             "size": "full", "reasoning": "x"}  # fmt: skip
+    bot, k, _, clock = make(tmp_path, reply, scorecard=1)
+    asyncio.run(bot.step())
+    assert bot.log.rows("open") == []
+    ask = bot.log.rows("ask")[0]
+    assert "80%+ calls have really won 56% (15 of 27)" in ask["blocked"]
+    assert ask["real_pct"] == 55.6
+    # the pick is still scored once the market settles: it won, so 80%+ goes to 16 of 28
+    tk = next(iter(bot.score.pending.values()))["ticker"]
+    k.results[tk] = "yes"
+    clock[0] = CLOSE + timedelta(minutes=10)
+    asyncio.run(bot.step())
+    again = Scorecard(bot.log.file.parent)
+    assert again.counts[3] == [16, 28] and not again.pending
+    assert "80+%: won 57% of 28" in bot.status["scorecard"]
+
+
+def test_scorecard_lets_a_cheap_side_through_that_the_60_floor_blocked(tmp_path: Path) -> None:
+    # under-60 calls have really won 55% (27 of 49): a side costing well under 50c passes
+    cheap = next(b for b in _choices() if b.cost < 45)
+    reply = {"expect_f": 74.0, "confidence": 55, "pick": cheap.id, "size": "full",
+             "reasoning": "x"}  # fmt: skip
+    bot, _, _, _ = make(tmp_path, reply, scorecard=1)
+    asyncio.run(bot.step())
+    assert len(bot.log.rows("open")) == 1
+    bot2, _, _, _ = make(tmp_path / "b", reply, scorecard=0)
+    asyncio.run(bot2.step())
+    assert bot2.log.rows("open") == []  # old way: under 60% is blocked

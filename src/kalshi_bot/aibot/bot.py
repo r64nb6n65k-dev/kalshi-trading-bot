@@ -19,6 +19,7 @@ from kalshi_bot.aibot.core import (
     Bet,
     Log,
     Picture,
+    Scorecard,
     Settings,
     bets,
     live_minutes,
@@ -81,6 +82,8 @@ class AIBot:
         self.index_ids: dict[str, str] = {}
         self._nws: dict[str, tuple[datetime, Any]] = {}
         self.status: dict[str, Any] = {"mode": self.mode, "cities": {}, "error": None}
+        self.score = Scorecard(log.file.parent)
+        self.status["scorecard"] = self.score.summary()
         for r in log.rows():
             if r.get("type") == "ask" and (t := parse_ts(r.get("t"))):
                 self.last_ask[str(r.get("event"))] = t
@@ -177,6 +180,11 @@ class AIBot:
     async def step(self) -> None:
         now = self.now_fn()
         self.status["checked_at"] = now.isoformat(timespec="seconds")
+        try:
+            await self.score.settle(self.k)
+            self.status["scorecard"] = self.score.summary()
+        except Exception:
+            logger.exception("aibot: scorecard failed")
         try:
             await self._settle()
         except Exception as exc:
@@ -290,8 +298,26 @@ class AIBot:
             data = {"pick": "none", "confidence": 0, "expect_f": None,
                     "reasoning": f"couldn't read Claude's reply: {text[:200]}"}  # fmt: skip
         pick = next((b for b in choices if b.id == data["pick"]), None)
+        if pick is not None and len(pick.legs) == 1:
+            ticker, side, _, _ = pick.legs[0]
+            self.score.note(et, ticker, side.value, data["confidence"])
+        real = self.score.rate(data["confidence"])
+        data["real"] = real
         blocked = ""
-        if pick is not None and data["confidence"] < self.s.min_confidence:
+        if self.s.scorecard and pick is not None:
+            if self.s.skip_half and data.get("size") == "half":
+                blocked = (
+                    f"{pick.id} not placed: Claude called it a close call (half) - sitting out"
+                )
+                pick = None
+            elif real <= pick.cost + self.s.score_margin:
+                blocked = (
+                    f"{pick.id} not placed: Claude said {data['confidence']}%, but "
+                    f"{self.score.label(data['confidence'])} - needs to beat "
+                    f"{pick.cost:.1f}c + {self.s.score_margin:g}"
+                )
+                pick = None
+        elif pick is not None and data["confidence"] < self.s.min_confidence:
             blocked = (
                 f"{pick.id} not placed: Claude only rated it {data['confidence']}% to win "
                 f"(needs {self.s.min_confidence}%)"
@@ -314,6 +340,7 @@ class AIBot:
             mode=self.mode,
             expect_f=data["expect_f"],
             confidence=data["confidence"],
+            real_pct=round(real, 1),
             size=data.get("size"),
             pick=pick.text() if pick else ("none - " + blocked if blocked else "none"),
             blocked=blocked,
@@ -391,13 +418,17 @@ class AIBot:
         if n < 1:
             self.log.write("skip", event=et, city=city, why="too small")
             return
-        if s.beat_price and cost_of(n) >= data["confidence"] * n:
+        need = (
+            data.get("real", data["confidence"]) - s.score_margin
+            if s.scorecard
+            else data["confidence"]
+        )
+        if (s.scorecard or s.beat_price) and cost_of(n) >= need * n:
             self.log.write(
                 "skip",
                 event=et,
                 city=city,
-                why=f"price moved: {cost_of(n) / n:.1f}c a contract is no longer under "
-                f"Claude's {data['confidence']}%",
+                why=f"price moved: {cost_of(n) / n:.1f}c a contract is no longer under {need:.0f}c",
             )
             return
         prices = [walk(lad, n, s.fee_rate)[1] for lad in ladders]  # highest price needed
@@ -448,6 +479,7 @@ class AIBot:
             legs=held,
             cost_cents=cost,
             confidence=data["confidence"],
+            real_pct=round(float(data.get("real") or 0), 1),
             size=data.get("size"),
             expect_f=data["expect_f"],
             reasoning=data["reasoning"],
