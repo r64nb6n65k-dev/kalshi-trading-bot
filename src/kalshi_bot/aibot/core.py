@@ -212,6 +212,12 @@ reading. Then pick that side.
   call; if you still can't explain the gap, give your honest lower confidence.
 - Each station reports in whole degrees Celsius, so the index moves in steps. Work out how
   many stations would have to tick up or down for the reading to cross the line.
+- You also get each station's last 15 minutes and, when available, the weather service's own
+  latest report for each station, which is finer than whole Celsius. Use them to judge how
+  close each station is to ticking: a station Kalshi shows as 16C that the weather service
+  has at 15.6C is about to drop to 15; one at 16.4C is closer to 17. A station flipping back
+  and forth between two values is sitting right on the edge. Count those fragile stations
+  when you work out how many ticks it would take to cross the line.
 - Think about time of day and sky: morning warm-up, afternoon peak, evening cool-down,
   clouds, rain, fronts, and how fast it's moving.
 - If you truly can't tell which side wins, pick "none" and you'll be asked again a few
@@ -268,6 +274,33 @@ def live_minutes(points: list[dict[str, Any]]) -> list[LiveMinute]:
     return out
 
 
+def station_history(
+    points: list[dict[str, Any]], now: datetime, minutes: int = 15
+) -> dict[str, list[tuple[datetime, float]]]:
+    """Each station's own readings (whole C, shown in F) over the last few minutes."""
+    out: dict[str, list[tuple[datetime, float]]] = {}
+    for p in sorted(points, key=lambda p: int(p.get("t") or 0)):
+        when = datetime.fromtimestamp(int(p.get("t") or 0) / 1000, tz=UTC)
+        if (now - when).total_seconds() > minutes * 60:
+            continue
+        for st in p.get("stations") or []:
+            if st.get("temp_f") is not None and st.get("station_id"):
+                out.setdefault(st["station_id"], []).append((when, float(st["temp_f"])))
+    return out
+
+
+def runs(vals: list[float]) -> str:
+    """60.8, 60.8, 59.0 -> '60.8x2 59.0' so a flip-flopping station is easy to spot."""
+    parts: list[str] = []
+    for v in vals:
+        if parts and parts[-1].split("x")[0] == f"{v:.1f}":
+            head, _, n = parts[-1].partition("x")
+            parts[-1] = f"{head}x{int(n or 1) + 1}"
+        else:
+            parts.append(f"{v:.1f}")
+    return " ".join(parts)
+
+
 @dataclass
 class Picture:
     city: str
@@ -278,6 +311,8 @@ class Picture:
     index: list[tuple[datetime, float]] = field(default_factory=list)  # Kalshi index, oldest first
     forecast: list[tuple[datetime, float, str]] = field(default_factory=list)  # NWS hourly
     live: list[LiveMinute] = field(default_factory=list)  # not-yet-final minutes, oldest first
+    history: dict[str, list[tuple[datetime, float]]] = field(default_factory=dict)  # per station
+    obs: dict[str, tuple[datetime, float]] = field(default_factory=dict)  # NWS latest, station: C
 
 
 def local(t: datetime, tz: str) -> str:
@@ -308,6 +343,20 @@ def prompt(pic: Picture, ms: list[Market], choices: list[Bet]) -> str:
         out.append(
             "Live station readings: "
             + ", ".join(f"{k} {v:.1f}" for k, v in sorted(last.stations.items()))
+        )
+    if pic.history:
+        out.append(
+            "Each station, last 15 min (F, oldest to newest, xN = same N minutes in a row): "
+            + "; ".join(f"{k} {runs([v for _, v in h])}" for k, h in sorted(pic.history.items()))
+        )
+    if pic.obs:
+        out.append(
+            "Weather service latest report per station (finer than Kalshi's whole C; Kalshi "
+            "rounds each station to whole C): "
+            + "; ".join(
+                f"{k} {c:.1f}C ({c * 1.8 + 32:.1f}F) at {local(t, pic.tz)}"
+                for k, (t, c) in sorted(pic.obs.items())
+            )
         )
     if pic.index:
         t, v = pic.index[-1]
