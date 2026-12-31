@@ -53,6 +53,8 @@ class Settings:
     data_dir: str = ""
     market: str = "weather"  # "weather" (hourly temps) or "btc" (Bitcoin 15-minute markets)
     btc_minutes: float = 5  # btc: asks Claude once, at this many minutes left
+    btc_winner: int = 0  # btc: 1 = always bet the side Claude predicts wins (price ignored)
+    btc_min_conf: int = 65  # btc winner mode: Claude must be at least this sure
 
     @classmethod
     def from_env(cls) -> Settings:
