@@ -51,6 +51,8 @@ class Settings:
     loop_seconds: float = 30.0
     fee_rate: float = 0.07
     data_dir: str = ""
+    market: str = "weather"  # "weather" (hourly temps) or "btc" (Bitcoin 15-minute markets)
+    btc_minutes: float = 5  # btc: asks Claude once, at this many minutes left
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -64,10 +66,11 @@ class Settings:
         return s
 
     def path(self) -> Path:
+        sub = "aibot-btc" if self.market.lower() == "btc" else "aibot"
         if self.data_dir:
-            return Path(self.data_dir)
+            return Path(self.data_dir) / ("btc" if sub == "aibot-btc" else "")
         vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
-        return Path(vol) / "aibot" if vol else Path("./data/aibot")
+        return Path(vol) / sub if vol else Path("./data") / sub
 
 
 SCORE_BUCKETS = ((0, 60), (60, 70), (70, 80), (80, 101))
@@ -79,16 +82,17 @@ class Scorecard:
     """Claude's real hit rate at each confidence level. Starts from the Dec 26-30 record and
     keeps learning: every market Claude picks a side on is scored once it settles."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, seed: list[list[int]] | None = None) -> None:
         folder.mkdir(parents=True, exist_ok=True)
         self.file = folder / "scorecard.json"
+        seed = SCORE_SEED if seed is None else seed
         data: dict[str, Any] = {}
         if self.file.exists():
             try:
                 data = json.loads(self.file.read_text())
             except ValueError:
                 data = {}
-        self.counts: list[list[int]] = data.get("counts") or [list(c) for c in SCORE_SEED]
+        self.counts: list[list[int]] = data.get("counts") or [list(c) for c in seed]
         self.pending: dict[str, dict[str, Any]] = data.get("pending") or {}
         self.done: list[str] = data.get("done") or []
 
@@ -106,8 +110,9 @@ class Scorecard:
         )
 
     def rate(self, conf: float) -> float:
+        """Real hit rate at this level; Claude's own number until there are 20 results."""
         won, n = self.counts[self.bucket(conf)]
-        return 100.0 * won / n if n else float(conf)
+        return 100.0 * won / n if n >= 20 else float(conf)
 
     def label(self, conf: float) -> str:
         b = self.bucket(conf)

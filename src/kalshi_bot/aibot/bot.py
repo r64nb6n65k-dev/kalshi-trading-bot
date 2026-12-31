@@ -362,10 +362,12 @@ class AIBot:
         if pick is not None:
             await self._buy(et, city, pick, data, now)
 
-    async def _ask(self, key: str, text_in: str) -> tuple[str, float]:
+    async def _ask(self, key: str, text_in: str, system: str | None = None) -> tuple[str, float]:
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=20, headers={"User-Agent": "kalshi-aibot"})
         from kalshi_bot.aibot.core import SYSTEM
+
+        SYSTEM = system or SYSTEM
 
         resp = await self.http.post(
             analyst.ANTHROPIC,
