@@ -2,6 +2,7 @@
 
 Paper:  python -m kalshi_bot.aibot
 Live:   env KALSHI_DRY_RUN=false python -m kalshi_bot.aibot --live
+Bitcoin 15-minute markets instead of weather: add AIBOT_MARKET=btc
 """
 
 from __future__ import annotations
@@ -34,7 +35,12 @@ def main() -> None:
 
     async def run() -> None:
         async with KalshiClient.from_settings(settings) as client:
-            bot = AIBot(client, s, Log(s.path()), live=want_live)
+            if s.market.lower() == "btc":
+                from kalshi_bot.aibot.btc import BtcBot
+
+                bot: AIBot = BtcBot(client, s, Log(s.path()), live=want_live)
+            else:
+                bot = AIBot(client, s, Log(s.path()), live=want_live)
             logging.getLogger("kalshi_bot.aibot").warning("AI bot starting: %s", bot.mode.upper())
             serve(bot)
             await bot.run()
