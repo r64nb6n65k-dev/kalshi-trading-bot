@@ -21,7 +21,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from kalshi_bot.aibot.bot import AIBot
+from kalshi_bot.aibot.bot import AIBot, ask_ladder
 from kalshi_bot.aibot.core import Bet, Log, Scorecard, Settings, no_ask, parse, yes_ask
 from kalshi_bot.exchange.models import Market, Side
 from kalshi_bot.weather.fees import fee_cents
@@ -199,10 +199,18 @@ class BtcBot(AIBot):
         if not spot:
             self.status["cities"]["BTC"] = f"{et}: no Bitcoin price"
             return
+        # Prices straight from the live order book: the market list lags on fast moves,
+        # which left the bot chasing a price that was already gone.
+        book = await self.k.get_orderbook(m.ticker)
+        live_yes = ask_ladder(book, Side.YES)
+        live_no = ask_ladder(book, Side.NO)
+        ya = live_yes[0][0] if live_yes else yes_ask(m)
+        na = live_no[0][0] if live_no else no_ask(m)
+        m = m.model_copy(update={"yes_ask": ya, "no_ask": na})
         choices: list[Bet] = []
         for bid, side, price, means in (
-            ("B1", Side.YES, yes_ask(m), yes_means),
-            ("B2", Side.NO, no_ask(m), "below" if yes_means == "above" else "above"),
+            ("B1", Side.YES, ya, yes_means),
+            ("B2", Side.NO, na, "below" if yes_means == "above" else "above"),
         ):
             if 0 < price <= self.s.max_price:
                 cost = price + fee_cents(price, 100, self.s.fee_rate) / 100

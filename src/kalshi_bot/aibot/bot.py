@@ -404,10 +404,16 @@ class AIBot:
         ladders: list[list[tuple[int, int]]] = []
         for t, side, seen, _ in pick.legs:
             cap = min(s.max_price, seen + s.max_slip)
-            lad = ask_ladder(await self.k.get_orderbook(t), side, cap)
+            book = await self.k.get_orderbook(t)
+            lad = ask_ladder(book, side, cap)
             if not lad:
+                best = ask_ladder(book, side)
+                now_at = f" (cheapest now {best[0][0]}c)" if best else " (no sellers)"
                 self.log.write(
-                    "skip", event=et, city=city, why=f"price moved: nothing at {cap}c or less"
+                    "skip",
+                    event=et,
+                    city=city,
+                    why=f"price moved: nothing at {cap}c or less{now_at}",
                 )
                 return
             ladders.append(lad)

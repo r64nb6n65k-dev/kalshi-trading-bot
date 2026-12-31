@@ -139,3 +139,20 @@ def test_winner_mode_bets_the_predicted_winner_even_at_a_fair_price(tmp_path: Pa
                          btc_winner=1)  # fmt: skip
     asyncio.run(bot2.step())
     assert bot2.log.rows("open") == [] and "needs 65%" in bot2.log.rows("ask")[0]["blocked"]
+
+
+def test_btc_uses_live_book_prices_not_the_lagging_market_list(tmp_path: Path) -> None:
+    import os
+
+    os.environ["ANTHROPIC_API_KEY"] = "test"
+    bot, k, http, _ = make(tmp_path, {"confidence": 80, "pick": "B2", "reasoning": "x"},
+                           btc_winner=1, max_price=95)  # fmt: skip
+
+    async def book(t: str) -> dict[str, Any]:
+        return {"yes": [[20, 300]], "no": [[70, 300]]}  # NO now 80c, YES 30c
+
+    k.get_orderbook = book  # type: ignore[method-assign]
+    asyncio.run(bot.step())
+    p = http.prompts[0]
+    assert "YES ask 30c / NO ask 80c" in p and "B2: NO below $94,000 @80c" in p
+    assert bot.log.rows("open")[0]["legs"][0]["price"] == 80.0
