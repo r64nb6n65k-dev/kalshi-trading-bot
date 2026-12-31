@@ -56,6 +56,14 @@ Reply with only a JSON object:
 your pick wins>, "pick": "<B1, B2 or none>", "reasoning": "<2-4 plain sentences>"}"""
 
 
+BTC_WINNER_SYSTEM = BTC_SYSTEM.replace(
+    "PREDICT THE WINNER and pick that side if it's worth it.",
+    """PREDICT THE WINNER and pick that side. The price doesn't matter here: always pick
+the side you expect to win, even if it's expensive. Pick
+"none" only when it's truly a coin flip (under 60%).""",
+)
+
+
 def candles_from(raw: Any) -> list[tuple[datetime, float, float, float, float, float]]:
     """Coinbase candles [time, low, high, open, close, volume] (newest first) ->
     oldest-first (time, open, high, low, close, volume)."""
@@ -212,7 +220,8 @@ class BtcBot(AIBot):
             self.status["cities"]["BTC"] = f"{et}: both sides over {self.s.max_price}c, skipped"
             return
         text_in = btc_prompt(m, target, yes_means, now, close, spot, candles, choices)
-        text, cost = await self._ask(key, text_in, BTC_SYSTEM)
+        winner = bool(self.s.btc_winner)
+        text, cost = await self._ask(key, text_in, BTC_WINNER_SYSTEM if winner else BTC_SYSTEM)
         self.last_ask[et] = now  # one look per market
         try:
             data = parse(text, {b.id for b in choices})
@@ -227,7 +236,14 @@ class BtcBot(AIBot):
         real = self.score.rate(data["confidence"])
         data["real"] = real
         blocked = ""
-        if pick is not None and data["confidence"] < self.s.score_floor:
+        data["winner_mode"] = winner
+        if winner:
+            if pick is not None and data["confidence"] < self.s.btc_min_conf:
+                blocked = (
+                    f"{pick.id} not placed: Claude only {data['confidence']}% sure "
+                    f"(needs {self.s.btc_min_conf}%)"
+                )
+        elif pick is not None and data["confidence"] < self.s.score_floor:
             blocked = f"{pick.id} not placed: Claude only rated it {data['confidence']}%"
         elif pick is not None and real <= pick.cost + self.s.score_margin:
             blocked = (

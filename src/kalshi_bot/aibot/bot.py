@@ -431,7 +431,7 @@ class AIBot:
             if s.scorecard
             else data["confidence"]
         )
-        if (s.scorecard or s.beat_price) and cost_of(n) >= need * n:
+        if not data.get("winner_mode") and (s.scorecard or s.beat_price) and cost_of(n) >= need * n:
             self.log.write(
                 "skip",
                 event=et,

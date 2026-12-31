@@ -123,3 +123,19 @@ def test_btc_waits_until_5_min_left_and_skips_weak_picks(tmp_path: Path) -> None
 def test_btc_uses_its_own_folder() -> None:
     assert Settings(market="btc").path().name == "aibot-btc"
     assert Settings().path().name == "aibot"
+
+
+def test_winner_mode_bets_the_predicted_winner_even_at_a_fair_price(tmp_path: Path) -> None:
+    import os
+
+    os.environ["ANTHROPIC_API_KEY"] = "test"
+    # 66% on a ~65.6c side: normal mode skips it (no edge), winner mode bets it
+    bot, _, http, _ = make(tmp_path, {"confidence": 66, "pick": "B1", "reasoning": "x"},
+                           btc_winner=1, btc_min_conf=65)  # fmt: skip
+    asyncio.run(bot.step())
+    assert len(bot.log.rows("open")) == 1
+    assert "The price doesn't matter here" in http.systems[0]
+    bot2, _, _, _ = make(tmp_path / "b", {"confidence": 62, "pick": "B1", "reasoning": "x"},
+                         btc_winner=1)  # fmt: skip
+    asyncio.run(bot2.step())
+    assert bot2.log.rows("open") == [] and "needs 65%" in bot2.log.rows("ask")[0]["blocked"]
