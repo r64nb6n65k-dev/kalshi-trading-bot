@@ -50,6 +50,9 @@ to a long shot just because it got cheaper. Don't sell a side that is winning ju
 the long shot. Favor the side that is most likely to win, at a price where the win is
 still worth it, and size so that one bad market can't undo a day of gains.
 
+Don't trade when Bitcoin is sitting right on the target: that's a coin flip, not an edge.
+Don't buy above about 95c: the win is too small for what you risk if it goes wrong.
+
 How the market works: each market has a target price. YES pays $1 if Bitcoin settles
 above the target at the close, NO pays $1 if it doesn't; the losing side pays nothing.
 Settlement is the average of the CF Benchmarks Bitcoin index over the last 60 seconds
