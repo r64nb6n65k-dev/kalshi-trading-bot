@@ -573,8 +573,8 @@ class AIBot:
 
 
 def board(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    opens = {r["id"]: r for r in rows if r.get("type") == "open"}
-    ends = {r["id"]: r for r in rows if r.get("type") == "settle"}
+    opens = {r["id"]: r for r in rows if r.get("type") == "open" and r.get("id")}
+    ends = {r["id"]: r for r in rows if r.get("type") == "settle" and r.get("id")}
     out = []
     for pid, r in opens.items():
         e = ends.get(pid)

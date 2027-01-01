@@ -121,3 +121,16 @@ def test_free_bot_cant_spend_more_than_it_has(tmp_path: Path) -> None:
                      "reasoning": "all in"}]  # fmt: skip
     asyncio.run(bot.step())
     assert 0 <= bot.acct.cash < 100 and 480 <= bot.acct.held[T]["n"] < 500
+
+
+def test_dashboard_works_with_free_mode_rows(tmp_path: Path) -> None:
+    from kalshi_bot.aibot.bot import board
+
+    bot, k, http, clock = make(tmp_path)
+    http.replies = [{"action": "buy", "side": "yes", "contracts": 10, "price": 57,
+                     "reasoning": "x"}]  # fmt: skip
+    asyncio.run(bot.step())
+    k.results[T] = "yes"
+    clock[0] = CLOSE + timedelta(minutes=1)
+    asyncio.run(bot.step())
+    board(bot.log.rows())  # settle rows without an id must not crash the page
