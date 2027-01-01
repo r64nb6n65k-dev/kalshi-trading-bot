@@ -207,3 +207,9 @@ def test_claude_gets_the_owners_goal() -> None:
 
     assert "I want to see this account grow" in FREE_SYSTEM
     assert "Go easy with long shots" in FREE_SYSTEM and "not lose money" in FREE_SYSTEM
+
+
+def test_claude_told_no_coin_flips_and_nothing_above_95c() -> None:
+    from kalshi_bot.aibot.free import FREE_SYSTEM
+
+    assert "sitting right on the target" in FREE_SYSTEM and "above about 95c" in FREE_SYSTEM
