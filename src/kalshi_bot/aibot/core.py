@@ -55,6 +55,8 @@ class Settings:
     btc_minutes: float = 5  # btc: asks Claude once, at this many minutes left
     btc_winner: int = 0  # btc: 1 = always bet the side Claude predicts wins (price ignored)
     btc_min_conf: int = 65  # btc winner mode: Claude must be at least this sure
+    free_every: int = 60  # free mode: seconds between Claude's looks at the market
+    free_bank: int = 300  # free mode: paper account to start with, dollars
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -68,9 +70,9 @@ class Settings:
         return s
 
     def path(self) -> Path:
-        sub = "aibot-btc" if self.market.lower() == "btc" else "aibot"
+        sub = {"btc": "aibot-btc", "free": "aibot-free"}.get(self.market.lower(), "aibot")
         if self.data_dir:
-            return Path(self.data_dir) / ("btc" if sub == "aibot-btc" else "")
+            return Path(self.data_dir) / sub.replace("aibot-", "").replace("aibot", "")
         vol = os.getenv("RAILWAY_VOLUME_MOUNT_PATH")
         return Path(vol) / sub if vol else Path("./data") / sub
 
