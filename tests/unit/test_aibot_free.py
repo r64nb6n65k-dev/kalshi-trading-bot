@@ -157,3 +157,46 @@ def test_dashboard_free_view_lists_every_trade(tmp_path: Path) -> None:
     total = f["moves"][1]["pnl"] + f["moves"][0]["pnl"]
     assert f["moves"][0]["market_total"] == total == f["realized"]
     assert f["markets"] == 1 and f["held"] == [] and f["cash"] == bot.acct.cash
+
+
+def test_free_bot_trades_live_when_started_live(tmp_path: Path) -> None:
+    os.environ["ANTHROPIC_API_KEY"] = "test"
+    k, http, clock = FakeK(), FakeHttp(), [NOW]
+    orders: list[Any] = []
+
+    class Resp:
+        def __init__(self, n: int, p: int) -> None:
+            self.fill_count, self.outcome_fill_price, self.order_id = n, p, "o1"
+
+    async def create_order(o: Any) -> Any:
+        orders.append(o)
+        price = o.yes_price or o.no_price
+        return Resp(o.count, price)
+
+    class Bal:
+        balance = 50000  # $500 real balance
+
+    async def get_balance() -> Any:
+        return Bal()
+
+    k.create_order = create_order  # type: ignore[attr-defined]
+    k.get_balance = get_balance  # type: ignore[attr-defined]
+    bot = FreeBot(k, Settings(market="free"), Log(tmp_path), live=True, http=http,
+                  now_fn=lambda: clock[0])  # fmt: skip
+    assert bot.mode == "live"
+    http.replies = [
+        {"action": "buy", "side": "yes", "contracts": 50, "price": 57, "reasoning": "x"},
+        {"action": "sell", "side": "yes", "contracts": 20, "price": 53, "reasoning": "y"},
+    ]
+    asyncio.run(bot.step())
+    assert "cash $500.00" in http.prompts[0]  # Claude sees the real balance
+    buy = orders[0]
+    assert buy.action.value == "buy" and buy.count == 50 and buy.yes_price == 57
+    assert buy.time_in_force.value == "immediate_or_cancel"
+    assert bot.acct.held[T]["n"] == 50 and bot.acct.start == 50000
+    clock[0] = NOW + timedelta(minutes=1, seconds=5)
+    asyncio.run(bot.step())
+    sell = orders[1]
+    assert sell.action.value == "sell" and sell.count == 20 and sell.yes_price == 54
+    assert bot.acct.held[T]["n"] == 30
+    assert bot.log.rows("trade")[0]["mode"] == "live"
