@@ -283,7 +283,8 @@ class FreeBot(AIBot):
             h["n"] += got
             h["cost"] += total + fee
             self.log.write("trade", event=t, city="BTC", mode="paper", action="buy", side=side,
-                           n=got, price=round(total / got, 1), cost_cents=total + fee)  # fmt: skip
+                           n=got, price=round(total / got, 1), cost_cents=total + fee,
+                           reasoning=d["reasoning"])  # fmt: skip
             a.note(f"{now.astimezone(CT):%-I:%M} bought {got} {side.upper()} @{total / got:.0f}c")
             return f"bought {got} {side.upper()} at avg {total / got:.1f}c"
         h = a.held.get(t)
@@ -303,7 +304,8 @@ class FreeBot(AIBot):
         if h["n"] <= 0:
             del a.held[t]
         self.log.write("exit", event=t, city="BTC", mode="paper", action="sell", side=side,
-                       n=got, price=round(total / got, 1), pnl=pnl)  # fmt: skip
+                       n=got, price=round(total / got, 1), pnl=pnl,
+                       reasoning=d["reasoning"])  # fmt: skip
         a.note(f"{now.astimezone(CT):%-I:%M} sold {got} {side.upper()} @{total / got:.0f}c "
                f"({pnl / 100:+.2f})")  # fmt: skip
         return f"sold {got} {side.upper()} at avg {total / got:.1f}c ({pnl / 100:+.2f})"

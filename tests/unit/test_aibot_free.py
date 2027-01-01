@@ -134,3 +134,26 @@ def test_dashboard_works_with_free_mode_rows(tmp_path: Path) -> None:
     clock[0] = CLOSE + timedelta(minutes=1)
     asyncio.run(bot.step())
     board(bot.log.rows())  # settle rows without an id must not crash the page
+
+
+def test_dashboard_free_view_lists_every_trade(tmp_path: Path) -> None:
+    from kalshi_bot.aibot.web import data
+
+    bot, k, http, clock = make(tmp_path)
+    http.replies = [
+        {"action": "buy", "side": "yes", "contracts": 30, "price": 57, "reasoning": "going up"},
+        {"action": "sell", "side": "yes", "contracts": 10, "price": 54, "reasoning": "trim"},
+    ]
+    asyncio.run(bot.step())
+    clock[0] = NOW + timedelta(minutes=1, seconds=5)
+    asyncio.run(bot.step())
+    k.results[T] = "yes"
+    clock[0] = CLOSE + timedelta(minutes=1)
+    asyncio.run(bot.step())
+    f = data(bot)["free"]
+    kinds = [m["type"] for m in f["moves"]]
+    assert kinds == ["settle", "exit", "trade"]  # newest first
+    assert f["moves"][2]["reasoning"] == "going up" and f["moves"][1]["reasoning"] == "trim"
+    total = f["moves"][1]["pnl"] + f["moves"][0]["pnl"]
+    assert f["moves"][0]["market_total"] == total == f["realized"]
+    assert f["markets"] == 1 and f["held"] == [] and f["cash"] == bot.acct.cash
