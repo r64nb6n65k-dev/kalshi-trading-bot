@@ -505,10 +505,14 @@ class AIBot:
             "AIBOT %s %s: %s (%s)", self.mode.upper(), et, pick.text(), data["reasoning"][:120]
         )
 
-    async def _order(self, ticker: str, side: Side, n: int, price: int) -> tuple[int, int]:
+    async def _order(
+        self, ticker: str, side: Side, n: int, price: int, action: Action = Action.BUY
+    ) -> tuple[int, int]:
+        """One immediate-or-cancel limit order. Buying: pays at most price. Selling: takes at
+        least price. Returns (contracts filled, fill price)."""
         o = OrderRequest(
             ticker=ticker,
-            action=Action.BUY,
+            action=action,
             side=side,
             count=n,
             type=OrderType.LIMIT,
@@ -522,6 +526,7 @@ class AIBot:
             self.log.write(
                 "order",
                 ticker=ticker,
+                action=action.value,
                 side=side.value,
                 n=n,
                 price=price,
@@ -533,6 +538,7 @@ class AIBot:
         self.log.write(
             "order",
             ticker=ticker,
+            action=action.value,
             side=side.value,
             n=n,
             price=price,

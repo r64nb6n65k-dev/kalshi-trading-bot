@@ -5,10 +5,13 @@ paper account and decides whatever it wants: buy YES or NO, sell what it holds, 
 wait. Any time in the 15 minutes, any size its cash allows, any price. The only goal
 it's given is to make money.
 
-Paper only. Fills walk the real order book, with Kalshi's fee. Held contracts settle at
-the close. Own log and account (folder aibot-free).
+Paper by default: fills walk the real order book, with Kalshi's fee, from a paper account.
+Live (KALSHI_DRY_RUN=false plus --live): real immediate-or-cancel orders on Kalshi, and the
+cash Claude sees is your real Kalshi balance. Held contracts settle at the close. Paper and
+live keep separate logs and accounts (folders aibot-free and aibot-free-live).
 
-Start: env AIBOT_MARKET=free python -m kalshi_bot.aibot
+Paper: env AIBOT_MARKET=free python -m kalshi_bot.aibot
+Live:  env KALSHI_DRY_RUN=false AIBOT_MARKET=free python -m kalshi_bot.aibot --live
 """
 
 from __future__ import annotations
@@ -23,14 +26,14 @@ from typing import Any
 from kalshi_bot.aibot.bot import AIBot, ask_ladder
 from kalshi_bot.aibot.btc import COINBASE, CT, SERIES, candles_from, typical_move
 from kalshi_bot.aibot.core import Log, Settings
-from kalshi_bot.exchange.models import Market, Side
+from kalshi_bot.exchange.models import Action, Market, Side
 from kalshi_bot.weather.fees import fee_cents
 from kalshi_bot.weather.fifteen import _book_levels
 from kalshi_bot.weather.sure import parse_ts
 
 logger = logging.getLogger(__name__)
 
-FREE_SYSTEM = """You are a trader with a paper account on Kalshi's Bitcoin 15-minute markets.
+FREE_SYSTEM = """You are a trader with an account on Kalshi's Bitcoin 15-minute markets.
 Your one goal: make money. There are no rules. You decide everything: whether to trade,
 which side, how many contracts, what price, when to sell, when to sit out.
 
@@ -98,11 +101,20 @@ def fill(levels: list[tuple[int, int]], n: int) -> tuple[int, int]:
     return got, total
 
 
+def last_price(levels: list[tuple[int, int]], n: int) -> int:
+    """Price of the last level needed to get n contracts (best levels first)."""
+    got = 0
+    for p, q in levels:
+        got += q
+        if got >= n:
+            return p
+    return levels[-1][0]
+
+
 class FreeBot(AIBot):
     """Claude trades the current Bitcoin 15-minute market however it likes (paper)."""
 
     def __init__(self, client: Any, s: Settings, log: Log, **kw: Any) -> None:
-        kw["live"] = False  # paper only
         super().__init__(client, s, log, **kw)
         self.acct = Account(log.file.parent, s.free_bank)
         self.last_look: datetime | None = None
@@ -115,7 +127,8 @@ class FreeBot(AIBot):
         )  # at the bid, if known
         equity = a.cash + held_val
         self.status["scorecard"] = (
-            f"paper account: cash ${a.cash / 100:,.2f}, holdings worth ${held_val / 100:,.2f}, "
+            f"{self.mode} account: cash ${a.cash / 100:,.2f}, "
+            f"holdings worth ${held_val / 100:,.2f}, "
             f"total ${equity / 100:,.2f} ({(equity - a.start) / 100:+,.2f} since start)"
         )
 
@@ -146,7 +159,7 @@ class FreeBot(AIBot):
             self.acct.cash += payout
             del self.acct.held[t]
             self.log.write(
-                "settle", event=t, city="BTC", mode="paper", side=h["side"], n=h["n"],
+                "settle", event=t, city="BTC", mode=self.mode, side=h["side"], n=h["n"],
                 result=res, payout=payout, pnl=pnl,
             )  # fmt: skip
             self.acct.note(f"{t}: held {h['n']} {h['side'].upper()} to the close, {res.upper()} "
@@ -166,6 +179,12 @@ class FreeBot(AIBot):
             return
         close, m = min(live, key=lambda x: x[0])
         self.last_look = now
+        if self.live:  # the cash Claude sees is the real Kalshi balance
+            bal = int((await self.k.get_balance()).balance)
+            if not self.acct.history and not self.acct.held and self.acct.cash == self.acct.start:
+                self.acct.start = bal
+            self.acct.cash = bal
+            self.acct.save()
         book = await self.k.get_orderbook(m.ticker)
         asks = {sd: ask_ladder(book, s) for sd, s in (("yes", Side.YES), ("no", Side.NO))}
         bids = {sd: sorted(_book_levels(book, sd), key=lambda x: -x[0]) for sd in ("yes", "no")}
@@ -179,7 +198,7 @@ class FreeBot(AIBot):
                  for t, h in self.acct.held.items() if t == m.ticker}  # fmt: skip
         self._show(marks)
         self.log.write(
-            "ask", event=m.ticker, city="BTC", model=self.s.model, mode="paper",
+            "ask", event=m.ticker, city="BTC", model=self.s.model, mode=self.mode,
             pick=f"{data['action']} {data.get('contracts', 0)} {data.get('side', '')} "
                  f"@{data.get('price', '')}c".strip(),
             blocked="" if result.startswith(("bought", "sold", "held")) else result,
@@ -277,13 +296,20 @@ class FreeBot(AIBot):
             got, total = fill(levels, want)
             if got == 0:
                 return f"didn't buy {side.upper()}: nothing at {cap}c or less (or no cash)"
+            if self.live:  # one order at the highest price needed: fills every level below it
+                top = last_price(levels, got)
+                got, px = await self._order(t, Side(side), got, top)
+                if got == 0:
+                    return f"didn't buy {side.upper()}: Kalshi order at {top}c didn't fill"
+                total = got * px
             fee = fee_cents(round(total / got), got, rate)
             a.cash -= total + fee
             h = a.held.setdefault(t, {"side": side, "n": 0, "cost": 0})
             h["n"] += got
             h["cost"] += total + fee
-            self.log.write("trade", event=t, city="BTC", mode="paper", action="buy", side=side,
-                           n=got, price=round(total / got, 1), cost_cents=total + fee)  # fmt: skip
+            self.log.write("trade", event=t, city="BTC", mode=self.mode, action="buy", side=side,
+                           n=got, price=round(total / got, 1), cost_cents=total + fee,
+                           reasoning=d["reasoning"])  # fmt: skip
             a.note(f"{now.astimezone(CT):%-I:%M} bought {got} {side.upper()} @{total / got:.0f}c")
             return f"bought {got} {side.upper()} at avg {total / got:.1f}c"
         h = a.held.get(t)
@@ -294,6 +320,12 @@ class FreeBot(AIBot):
         got, total = fill(levels, min(d["contracts"], h["n"]))
         if got == 0:
             return f"didn't sell {side.upper()}: no bids at {floor}c or more"
+        if self.live:  # one sell order at the lowest price needed
+            low = last_price(levels, got)
+            got, px = await self._order(t, Side(side), got, low, Action.SELL)
+            if got == 0:
+                return f"didn't sell {side.upper()}: Kalshi order at {low}c didn't fill"
+            total = got * px
         fee = fee_cents(round(total / got), got, rate)
         basis = round(h["cost"] * got / h["n"])
         pnl = total - fee - basis
@@ -302,8 +334,9 @@ class FreeBot(AIBot):
         h["cost"] -= basis
         if h["n"] <= 0:
             del a.held[t]
-        self.log.write("exit", event=t, city="BTC", mode="paper", action="sell", side=side,
-                       n=got, price=round(total / got, 1), pnl=pnl)  # fmt: skip
+        self.log.write("exit", event=t, city="BTC", mode=self.mode, action="sell", side=side,
+                       n=got, price=round(total / got, 1), pnl=pnl,
+                       reasoning=d["reasoning"])  # fmt: skip
         a.note(f"{now.astimezone(CT):%-I:%M} sold {got} {side.upper()} @{total / got:.0f}c "
                f"({pnl / 100:+.2f})")  # fmt: skip
         return f"sold {got} {side.upper()} at avg {total / got:.1f}c ({pnl / 100:+.2f})"

@@ -3,7 +3,7 @@
 Paper:  python -m kalshi_bot.aibot
 Live:   env KALSHI_DRY_RUN=false python -m kalshi_bot.aibot --live
 Bitcoin 15-minute markets instead of weather: add AIBOT_MARKET=btc
-Bitcoin, no rules, Claude trades freely (paper): add AIBOT_MARKET=free
+Bitcoin, no rules, Claude trades freely: add AIBOT_MARKET=free (paper, or live as above)
 """
 
 from __future__ import annotations
@@ -39,9 +39,8 @@ def main() -> None:
             if s.market.lower() == "free":
                 from kalshi_bot.aibot.free import FreeBot
 
-                if want_live:
-                    print("Free mode is paper only; starting on paper.", file=sys.stderr)
-                bot: AIBot = FreeBot(client, s, Log(s.path()))
+                folder = s.path().with_name(s.path().name + "-live") if want_live else s.path()
+                bot: AIBot = FreeBot(client, s, Log(folder), live=want_live)
             elif s.market.lower() == "btc":
                 from kalshi_bot.aibot.btc import BtcBot
 
