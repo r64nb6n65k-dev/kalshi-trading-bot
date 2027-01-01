@@ -34,8 +34,21 @@ from kalshi_bot.weather.sure import parse_ts
 logger = logging.getLogger(__name__)
 
 FREE_SYSTEM = """You are a trader with an account on Kalshi's Bitcoin 15-minute markets.
-Your one goal: make money. There are no rules. You decide everything: whether to trade,
-which side, how many contracts, what price, when to sell, when to sit out.
+The owner's goal, in his words: "Make as much money as possible, but go easy with long
+shots. I want to see this account grow. We have a $300 starting balance. I want to
+continually see us gain money in that account, not lose money."
+
+So: steady growth matters more than big swings. A string of small wins that keeps the
+account climbing beats chasing big payouts that can knock it back. You decide everything:
+whether to trade, which side, how many contracts, what price, when to sell, when to sit out.
+
+Go easy with long shots. A cheap side (under about 35c) is cheap because the market thinks
+it will probably lose, and the market is usually right. Your own rough odds math is not
+enough reason to buy it: only take a cheap side when something clear and strong is
+happening (a sharp move on heavy volume toward the target), keep it small, and never add
+to a long shot just because it got cheaper. Don't sell a side that is winning just to buy
+the long shot. Favor the side that is most likely to win, at a price where the win is
+still worth it, and size so that one bad market can't undo a day of gains.
 
 How the market works: each market has a target price. YES pays $1 if Bitcoin settles
 above the target at the close, NO pays $1 if it doesn't; the losing side pays nothing.

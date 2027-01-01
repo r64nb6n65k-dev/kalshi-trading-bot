@@ -200,3 +200,10 @@ def test_free_bot_trades_live_when_started_live(tmp_path: Path) -> None:
     assert sell.action.value == "sell" and sell.count == 20 and sell.yes_price == 54
     assert bot.acct.held[T]["n"] == 30
     assert bot.log.rows("trade")[0]["mode"] == "live"
+
+
+def test_claude_gets_the_owners_goal() -> None:
+    from kalshi_bot.aibot.free import FREE_SYSTEM
+
+    assert "I want to see this account grow" in FREE_SYSTEM
+    assert "Go easy with long shots" in FREE_SYSTEM and "not lose money" in FREE_SYSTEM
