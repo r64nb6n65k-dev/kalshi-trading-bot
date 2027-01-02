@@ -264,6 +264,11 @@ class FreeBot(AIBot):
                 f"Your account: cash ${a.cash / 100:,.2f} (started with ${a.start / 100:,.2f}).",
                 "You hold: " + ("; ".join(held) if held else "nothing"),
                 "Your recent trades: " + (" | ".join(a.history[-8:]) if a.history else "none"),
+                *(
+                    [f"Every buy is at least {self.s.free_min} contracts (the owner's minimum)."]
+                    if self.s.free_min
+                    else []
+                ),
             ]
         )
 
@@ -303,7 +308,7 @@ class FreeBot(AIBot):
                 return f"didn't buy {side.upper()}: still holding {h['side'].upper()} (sell first)"
             cap = d["price"] or 99
             levels = [(p, q) for p, q in asks[side] if p <= cap]
-            want = d["contracts"]
+            want = max(d["contracts"], self.s.free_min)  # owner's minimum per buy
             while want > 0:  # most it can afford
                 got, total = fill(levels, want)
                 if got == 0 or total + fee_cents(round(total / got), got, rate) <= a.cash:
