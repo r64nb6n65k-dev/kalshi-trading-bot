@@ -57,6 +57,7 @@ class Settings:
     btc_min_conf: int = 65  # btc winner mode: Claude must be at least this sure
     free_every: int = 60  # free mode: seconds between Claude's looks at the market
     free_bank: int = 300  # free mode: paper account to start with, dollars
+    free_min: int = 50  # free mode: every buy is at least this many contracts (0 = off)
 
     @classmethod
     def from_env(cls) -> Settings:

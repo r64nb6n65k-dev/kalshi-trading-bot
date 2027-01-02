@@ -213,3 +213,13 @@ def test_claude_told_no_coin_flips_and_nothing_above_95c() -> None:
     from kalshi_bot.aibot.free import FREE_SYSTEM
 
     assert "sitting right on the target" in FREE_SYSTEM and "above about 95c" in FREE_SYSTEM
+
+
+def test_every_buy_is_at_least_50_contracts(tmp_path: Path) -> None:
+    assert Settings().free_min == 50
+    bot, _, http, _ = make(tmp_path)
+    http.replies = [{"action": "buy", "side": "yes", "contracts": 20, "price": 57,
+                     "reasoning": "small"}]  # fmt: skip
+    asyncio.run(bot.step())
+    assert bot.acct.held[T]["n"] == 50
+    assert "at least 50 contracts" in http.prompts[0]
